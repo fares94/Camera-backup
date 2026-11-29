@@ -31,7 +31,38 @@ jobs:
           umask 077
           export CB_KEYSTORE="$(mktemp "$RUNNER_TEMP/camera-backup.XXXXXX")"
           trap 'rm -f "$CB_KEYSTORE"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$CB_KEYSTORE"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$CB_KEYSTORE"
+          strip_line_endings() {
+            local value="$1"
+            while [[ "$value" == *$'\n' || "$value" == *$'\r' ]]; do
+              value="${value%?}"
+            done
+            printf '%s' "$value"
+          }
+          check_store() {
+            keytool -list -keystore "$CB_KEYSTORE" -storepass:env CB_STORE_PASSWORD >/dev/null 2>&1
+          }
+          if ! check_store; then
+            export CB_STORE_PASSWORD="$(strip_line_endings "$CB_STORE_PASSWORD")"
+            if ! check_store; then
+              echo "::error::CB_STORE_PASSWORD cannot open the keystore decoded from CB_KEYSTORE_BASE64."
+              exit 1
+            fi
+          fi
+          if ! keytool -list -keystore "$CB_KEYSTORE" -alias camera-backup -storepass:env CB_STORE_PASSWORD >/dev/null 2>&1; then
+            echo "::error::The configured keystore does not contain the camera-backup alias."
+            exit 1
+          fi
+          check_key() {
+            keytool -certreq -keystore "$CB_KEYSTORE" -alias camera-backup -storepass:env CB_STORE_PASSWORD -keypass:env CB_KEY_PASSWORD -file /dev/null >/dev/null 2>&1
+          }
+          if ! check_key; then
+            export CB_KEY_PASSWORD="$(strip_line_endings "$CB_KEY_PASSWORD")"
+            if ! check_key; then
+              echo "::error::CB_KEY_PASSWORD could not unlock the camera-backup private key."
+              exit 1
+            fi
+          fi
           bash gradlew :app:test :app:assembleRelease --build-cache
           find app/build/test-results -name 'TEST-com.bohamed.camerabackup.HashTest.xml' | grep HashTest
           tools="$ANDROID_HOME/build-tools/36.0.0"
