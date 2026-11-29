@@ -53,16 +53,38 @@ jobs:
             echo "::error::The configured keystore does not contain the camera-backup alias."
             exit 1
           fi
-          check_key() {
-            keytool -certreq -keystore "$CB_KEYSTORE" -alias camera-backup -storepass:env CB_STORE_PASSWORD -keypass:env CB_KEY_PASSWORD -file /dev/null >/dev/null 2>&1
+          export CB_KEY_PASSWORD_TRIMMED="$(strip_line_endings "$CB_KEY_PASSWORD")"
+          cat > "$RUNNER_TEMP/CheckSigningKey.java" <<'JAVA'
+          import java.io.File;
+          import java.security.KeyStore;
+          import java.security.UnrecoverableKeyException;
+
+          class CheckSigningKey {
+              public static void main(String[] args) throws Exception {
+                  var storePassword = System.getenv("CB_STORE_PASSWORD").toCharArray();
+                  var store = KeyStore.getInstance(new File(System.getenv("CB_KEYSTORE")), storePassword);
+                  for (var variable : new String[]{"CB_KEY_PASSWORD", "CB_KEY_PASSWORD_TRIMMED", "CB_STORE_PASSWORD"}) {
+                      // PKCS12 stores made by keytool use the store password for the private key.
+                      if (variable.equals("CB_STORE_PASSWORD") && !store.getType().equalsIgnoreCase("PKCS12")) continue;
+                      try {
+                          if (store.getKey("camera-backup", System.getenv(variable).toCharArray()) instanceof java.security.PrivateKey) {
+                              System.out.println(variable);
+                              return;
+                          }
+                      } catch (UnrecoverableKeyException rejectedPassword) {
+                          // Try the next configured value.
+                      }
+                  }
+                  System.exit(1);
+              }
           }
-          if ! check_key; then
-            export CB_KEY_PASSWORD="$(strip_line_endings "$CB_KEY_PASSWORD")"
-            if ! check_key; then
-              echo "::error::CB_KEY_PASSWORD could not unlock the camera-backup private key."
-              exit 1
-            fi
+          JAVA
+          if ! signing_password_variable="$(java "$RUNNER_TEMP/CheckSigningKey.java")"; then
+            echo "::error::The configured passwords could not unlock the camera-backup private key."
+            exit 1
           fi
+          export CB_KEY_PASSWORD="${!signing_password_variable}"
+          unset CB_KEY_PASSWORD_TRIMMED
           bash gradlew :app:test :app:assembleRelease --build-cache
           find app/build/test-results -name 'TEST-com.bohamed.camerabackup.HashTest.xml' | grep HashTest
           tools="$ANDROID_HOME/build-tools/36.0.0"
