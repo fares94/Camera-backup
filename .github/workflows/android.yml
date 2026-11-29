@@ -26,14 +26,27 @@ jobs:
           CB_STORE_PASSWORD: ${{ secrets.CB_STORE_PASSWORD }}
           CB_KEY_PASSWORD: ${{ secrets.CB_KEY_PASSWORD }}
         run: |
-          set -eu
+          set -euo pipefail
           test -n "$KEYSTORE_BASE64"
-          export CB_KEYSTORE="$RUNNER_TEMP/camera-backup.jks"
+          umask 077
+          export CB_KEYSTORE="$(mktemp "$RUNNER_TEMP/camera-backup.XXXXXX")"
+          trap 'rm -f "$CB_KEYSTORE"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$CB_KEYSTORE"
-          bash gradlew testReleaseUnitTest assembleRelease --build-cache
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
+          bash gradlew :app:test :app:assembleRelease --build-cache
+          find app/build/test-results -name 'TEST-com.bohamed.camerabackup.HashTest.xml' | grep HashTest
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk=app/build/outputs/apk/release/app-release.apk
+          verification="$("$tools/apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verification"
+          expected="$(keytool -exportcert -keystore "$CB_KEYSTORE" -alias camera-backup -storepass:env CB_STORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$verification")"
+          test "$actual" = "$expected"
+          package="$("$tools/aapt" dump badging "$apk" | sed -n '/^package: /p')"
+          printf '%s\n' "$package"
+          grep -F "name='com.bohamed.camerabackup' versionCode='2' versionName='1.1.0'" <<< "$package"
+          cp "$apk" CameraBackup-V1.1.0.apk
       - uses: actions/upload-artifact@v4
         with:
           name: CameraBackup-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: CameraBackup-V1.1.0.apk
           if-no-files-found: error

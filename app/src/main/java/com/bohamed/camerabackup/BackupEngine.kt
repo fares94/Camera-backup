@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract as Docs
+import android.provider.OpenableColumns
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import org.json.JSONObject
@@ -14,7 +15,7 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.*
 
-data class Media(val uri: Uri, val name: String, val mime: String, val size: Long, val date: Long, val path: String = name) {
+data class Media(val uri: Uri, val name: String, val mime: String, val size: Long, val date: Long, val path: String = name, val manual: Boolean = false) {
     val video get() = mime.startsWith("video/")
 }
 data class Verified(val phone: Media, val usb: Media, val hash: String)
@@ -65,20 +66,35 @@ class BackupEngine(val context: Context) {
         tree = previous
         return false
     }
-    fun phone(includeVideos: Boolean = prefs.getBoolean("videos", false)): List<Media> {
+    fun phone(
+        includeVideos: Boolean = prefs.getBoolean("videos", false),
+        includeScreenshots: Boolean = prefs.getBoolean("screenshots", false),
+    ): List<Media> {
         val output = mutableListOf<Media>()
-        fun query(collection: Uri) {
+        fun query(collection: Uri, paths: List<String>) {
             val cols = arrayOf("_id", "_display_name", "mime_type", "_size", "datetaken", "date_modified")
-            cr.query(collection, cols, "relative_path = ? AND is_pending = 0 AND is_trashed = 0", arrayOf("DCIM/Camera/"), "_id DESC")?.use { c ->
+            cr.query(collection, cols, "relative_path COLLATE NOCASE IN (${paths.joinToString { "?" }}) AND is_pending = 0 AND is_trashed = 0", paths.toTypedArray(), "_id DESC")?.use { c ->
                 while (c.moveToNext()) {
                     val u = ContentUris.withAppendedId(collection, c.getLong(0))
                     output += Media(u, c.getString(1), c.getString(2) ?: "application/octet-stream", c.getLong(3), c.getLong(4).takeIf { it > 0 } ?: c.getLong(5) * 1000)
                 }
             }
         }
-        query(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY))
-        if (includeVideos) query(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY))
+        val camera = listOf("DCIM/Camera/")
+        val screenshots = if (includeScreenshots) listOf("DCIM/Screenshots/", "Pictures/Screenshots/") else emptyList()
+        query(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), camera + screenshots)
+        if (includeVideos) query(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), camera)
         return output
+    }
+    private fun pickedMedia(uri: Uri): Media {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        return cr.query(uri, columns, null, null, null)?.use { cursor ->
+            check(cursor.moveToFirst()) { "Selected file is unavailable" }
+            val name = cursor.getString(0)
+            check(!name.isNullOrBlank() && name != "." && name != ".." && '/' !in name) { "Invalid filename" }
+            val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+            Media(uri, name, cr.getType(uri) ?: "application/octet-stream", size, System.currentTimeMillis(), manual = true)
+        } ?: error("Unable to read selected file")
     }
     private data class Doc(val uri: Uri, val name: String, val mime: String, val size: Long, val date: Long)
     private fun children(dir: Uri): List<Doc> {
@@ -100,28 +116,29 @@ class BackupEngine(val context: Context) {
         return children(r).firstOrNull { it.name == "Camera Backup" && it.mime == Docs.Document.MIME_TYPE_DIR }?.uri
             ?: if (create) folder(r, "Camera Backup") else error("No Camera Backup folder")
     }
-    fun usb(): List<Media> {
+    fun usb(includeManual: Boolean = false): List<Media> {
         val r = try { backupRoot(false) } catch (e: IllegalStateException) { if (e.message == "No Camera Backup folder") return emptyList() else throw e }
         val out = mutableListOf<Media>()
-        fun scan(dir: Uri, path: String) {
+        fun scan(dir: Uri, path: String, manual: Boolean = false) {
             for (d in children(dir)) {
-                if (d.name.startsWith(".cb-") || d.name == "CameraBackupIndex" || d.name.endsWith(".cbpartial")) continue
-                if (d.mime == Docs.Document.MIME_TYPE_DIR) scan(d.uri, path + d.name + "/")
+                if (d.name.startsWith(".cb-") && d.name.endsWith(".cbpartial")) continue
+                if (!manual && (d.name.startsWith(".cb-") || d.name == "CameraBackupIndex" || d.name.endsWith(".cbpartial"))) continue
+                if (d.mime == Docs.Document.MIME_TYPE_DIR) scan(d.uri, path + d.name + "/", manual || (path.isEmpty() && d.name == "Manually selected files"))
                 else {
                     val mime = if (d.mime.startsWith("image/") || d.mime.startsWith("video/")) d.mime else MimeTypeMap.getSingleton().getMimeTypeFromExtension(d.name.substringAfterLast('.').lowercase()) ?: d.mime
-                    if (mime.startsWith("image/") || mime.startsWith("video/") || d.name.endsWith(".dng", true)) out += Media(d.uri, d.name, mime, d.size, d.date, path + d.name)
+                    if ((manual && includeManual) || mime.startsWith("image/") || mime.startsWith("video/") || d.name.endsWith(".dng", true)) out += Media(d.uri, d.name, mime, d.size, d.date, path + d.name)
                 }
             }
         }
         scan(r, "")
         return out
     }
-    fun sourceUri(m: Media): Uri = if (m.uri.authority == "media") MediaStore.setRequireOriginal(m.uri) else m.uri
+    fun sourceUri(m: Media): Uri = if (!m.manual && m.uri.authority == "media") MediaStore.setRequireOriginal(m.uri) else m.uri
     private fun input(m: Media): InputStream = cr.openInputStream(sourceUri(m)) ?: error("Unable to read ${m.name}")
     fun hash(m: Media, checkpoint: () -> Unit = {}): String = input(m).use { sha256(it, checkpoint) }
     fun index(checkpoint: () -> Unit = {}): Map<String, List<Media>> {
         val map = mutableMapOf<String, MutableList<Media>>()
-        for (m in usb()) { checkpoint(); val h = hash(m, checkpoint); map.getOrPut(h) { mutableListOf() }.add(m) }
+        for (m in usb(includeManual = true)) { checkpoint(); val h = hash(m, checkpoint); map.getOrPut(h) { mutableListOf() }.add(m) }
         return map
     }
     fun eligible(includeVideos: Boolean = true, checkpoint: () -> Unit = {}): List<Verified> {
@@ -160,6 +177,13 @@ class BackupEngine(val context: Context) {
         }.sortedByDescending { it.optLong("backupTimestamp") }
     }
     private fun destination(m: Media): Pair<Uri, String> {
+        if (m.manual) {
+            val dir = folder(backupRoot(true), "Manually selected files")
+            val documents = children(dir)
+            if (documents.none { it.name.equals(m.name, true) }) return dir to "Manually selected files/"
+            val subfolder = uniqueName("Files", documents.map { it.name }.toSet())
+            return folder(dir, subfolder) to "Manually selected files/$subfolder/"
+        }
         val r = backupRoot(true)
         if (!prefs.getBoolean("organize", true)) return r to ""
         val device = (android.provider.Settings.Global.getString(context.contentResolver, "device_name") ?: Build.MODEL).replace(Regex("[/\\\\:]"), "_").take(80).ifBlank { "Android" }
@@ -184,25 +208,45 @@ class BackupEngine(val context: Context) {
         }
         return digest.digest().hex()
     }
-    fun sync(checkpoint: () -> Unit, report: (Progress) -> Unit): Progress {
+    fun sync(checkpoint: () -> Unit, report: (Progress) -> Unit, selected: List<Uri>? = null): Progress {
         val start = System.currentTimeMillis()
-        val all = phone()
-        var p = Progress("Backing up", total = all.size, totalBytes = all.sumOf { it.size }, started = start)
+        var p = Progress("Backing up", total = selected?.size ?: 0, started = start)
         report(p)
-        var photos = 0; var videos = 0
+        var photos = 0; var videos = 0; var otherFiles = 0
         try {
             check(drive()?.writable == true) { "USB drive is read-only or unavailable" }
             val known = index(checkpoint).toMutableMap()
             val existingRecords = manifest().distinctBy { it.optString("relativePath") }.associateBy { it.optString("relativePath") }
-            val planned = all.map { m -> checkpoint(); m to hash(m, checkpoint) }
-            p = p.copy(totalBytes = planned.filter { (m, h) -> known[h].orEmpty().none { it.size == m.size } }.distinctBy { it.second }.sumOf { it.first.size })
+            val all = selected?.mapNotNull { uri ->
+                checkpoint()
+                try {
+                    pickedMedia(uri)
+                } catch (e: Exception) {
+                    p = p.copy(done = p.done + 1, failed = p.failed + 1, errors = p.errors + (e.message ?: "Unable to read selected file"))
+                    null
+                }
+            } ?: phone()
+            val planned = all.mapNotNull { m ->
+                checkpoint()
+                try {
+                    m to hash(m, checkpoint)
+                } catch (e: Exception) {
+                    if (selected == null || e is Cancelled || drive() == null) throw e
+                    p = p.copy(done = p.done + 1, failed = p.failed + 1, errors = p.errors + "${m.name}: ${e.message}")
+                    null
+                }
+            }
+            p = p.copy(total = selected?.size ?: all.size, totalBytes = planned.filter { (m, h) ->
+                known[h].orEmpty().none { m.size < 0 || it.size == m.size }
+            }.distinctBy { it.second }.sumOf { it.first.size.coerceAtLeast(0) })
             report(p)
             for ((m, h) in planned) {
                 checkpoint()
                 p = p.copy(current = m.name); report(p)
+                var pending: Uri? = null
                 try {
                     check(hash(m, checkpoint) == h) { "Original changed during backup" }
-                    val match = known[h].orEmpty().firstOrNull { it.size == m.size }
+                    val match = known[h].orEmpty().firstOrNull { m.size < 0 || it.size == m.size }
                     if (match != null) {
                         check(hash(match, checkpoint) == h) { "USB copy changed during backup" }
                         if (existingRecords[match.path]?.optString("sha256") != h || existingRecords[match.path]?.optBoolean("verified") != true) journal(match, h, match.path, m.date)
@@ -213,23 +257,38 @@ class BackupEngine(val context: Context) {
                         check(free == null || free >= m.size) { "Insufficient USB space" }
                         check(drive()?.fat32 != true || m.size <= 4_294_967_295L) { "File exceeds FAT32 maximum size" }
                         val (dir, path) = destination(m)
-                        val name = uniqueName(m.name, children(dir).map { it.name }.toSet())
+                        val name = if (m.manual) m.name else uniqueName(m.name, children(dir).map { it.name }.toSet())
                         val tmp = Docs.createDocument(cr, dir, "application/octet-stream", ".cb-${UUID.randomUUID()}.cbpartial") ?: error("Cannot create temporary file")
-                        val copied = copy(m, tmp, checkpoint) { n -> p = p.copy(bytes = p.bytes + n); report(p) }
+                        pending = tmp
+                        var written = 0L
+                        val copied = copy(m, tmp, checkpoint) { n ->
+                            written += n
+                            p = p.copy(bytes = p.bytes + n, totalBytes = p.totalBytes + if (m.size < 0) n else 0L)
+                            report(p)
+                        }
                         check(copied == h && hash(m.copy(uri = tmp), checkpoint) == h && hash(m, checkpoint) == h) { "Verification failed or original changed" }
                         check(children(dir).none { it.name.equals(name, true) }) { "Filename conflict" }
                         val final = Docs.renameDocument(cr, tmp, name) ?: error("Unable to finalize file")
+                        pending = final
                         val actual = children(dir).firstOrNull { Docs.getDocumentId(it.uri) == Docs.getDocumentId(final) } ?: error("Final file not found")
                         val dest = m.copy(uri = final, name = actual.name, path = path + actual.name, size = actual.size)
-                        check(dest.size == m.size && hash(dest, checkpoint) == h) { "Final verification failed" }
+                        check(dest.size == written && (m.size < 0 || dest.size == m.size) &&
+                            (!m.manual || actual.name == m.name) && hash(dest, checkpoint) == h) { "Final verification failed" }
                         journal(dest, h, dest.path, m.date)
+                        pending = null
                         known[h] = known[h].orEmpty() + dest
-                        if (m.video) videos++ else photos++
+                        when {
+                            m.video -> videos++
+                            !m.manual || m.mime.startsWith("image/") -> photos++
+                            else -> otherFiles++
+                        }
                         p = p.copy(verified = p.verified + 1, copied = p.copied + 1)
                     }
                 } catch (e: Cancelled) { throw e } catch (e: Exception) {
                     p = p.copy(failed = p.failed + 1, errors = p.errors + "${m.name}: ${e.message}")
                     if (drive() == null) throw e
+                } finally {
+                    pending?.let { runCatching { Docs.deleteDocument(cr, it) } }
                 }
                 p = p.copy(done = p.done + 1); report(p)
             }
@@ -237,12 +296,12 @@ class BackupEngine(val context: Context) {
         } catch (_: Cancelled) { p = p.copy(status = "Cancelled") }
         catch (e: Exception) { p = p.copy(status = "Interrupted", errors = p.errors + (e.message ?: "USB unavailable")) }
         if (p.status == "Completed") prefs.edit().putLong("last", System.currentTimeMillis()).apply()
-        saveHistory(p, photos, videos)
+        saveHistory(p, photos, videos, otherFiles)
         report(p)
         return p
     }
     fun verify(checkpoint: () -> Unit, report: (Progress) -> Unit): Progress {
-        val files = usb(); val records = manifest().distinctBy { it.optString("relativePath") }
+        val files = usb(includeManual = true); val records = manifest().distinctBy { it.optString("relativePath") }
         val map = files.associateBy { it.path }
         var p = Progress("Verifying backup", total = records.size + files.count { f -> records.none { it.optString("relativePath") == f.path } })
         for (r in records) {
@@ -289,9 +348,9 @@ class BackupEngine(val context: Context) {
         }
         return p.copy(status = if (p.failed == 0) "Completed" else "Failed").also(report)
     }
-    private fun saveHistory(p: Progress, photos: Int, videos: Int) {
+    private fun saveHistory(p: Progress, photos: Int, videos: Int, otherFiles: Int) {
         val a = org.json.JSONArray(prefs.getString("history", "[]"))
-        a.put(JSONObject().put("start", p.started).put("drive", drive()?.name ?: "USB").put("photos", photos).put("videos", videos).put("bytes", p.bytes).put("duration", System.currentTimeMillis() - p.started).put("success", p.verified).put("failed", p.failed).put("status", p.status).put("errors", org.json.JSONArray(p.errors)))
+        a.put(JSONObject().put("start", p.started).put("drive", drive()?.name ?: "USB").put("photos", photos).put("videos", videos).put("otherFiles", otherFiles).put("bytes", p.bytes).put("duration", System.currentTimeMillis() - p.started).put("success", p.verified).put("failed", p.failed).put("status", p.status).put("errors", org.json.JSONArray(p.errors)))
         prefs.edit().putString("history", a.toString()).apply()
     }
 }

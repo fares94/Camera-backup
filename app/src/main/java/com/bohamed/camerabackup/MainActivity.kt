@@ -85,6 +85,7 @@ fun CameraApp() {
     val scope = rememberCoroutineScope()
     var theme by remember { mutableStateOf(prefs.getString("theme", "Follow system")!!) }
     var videos by remember { mutableStateOf(prefs.getBoolean("videos", false)) }
+    var screenshots by remember { mutableStateOf(prefs.getBoolean("screenshots", false)) }
     var organize by remember { mutableStateOf(prefs.getBoolean("organize", true)) }
     var auto by remember { mutableStateOf(prefs.getBoolean("auto", true)) }
     var reminder by remember { mutableIntStateOf(prefs.getInt("reminder", 0)) }
@@ -94,7 +95,7 @@ fun CameraApp() {
     var refresh by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var low by remember { mutableStateOf(false) }
+    var pendingBackup by remember { mutableStateOf<List<Uri>?>(null) }
     var files by remember { mutableStateOf(emptyList<Media>()) }
     var verified by remember { mutableStateOf(emptyList<Verified>()) }
     var selected by remember { mutableStateOf(emptySet<Uri>()) }
@@ -114,13 +115,28 @@ fun CameraApp() {
             deletionRequested = emptyList(); screen = "home"; refresh++
         }
     }
-    fun start(mode: String, approved: Boolean = false) {
-        if (busy || loading || drive == null) return
-        if (mode == "sync" && drive?.writable != true) { error = "The selected USB drive is read-only."; return }
-        if (!mediaGranted(ctx, videos || mode != "sync")) { permission.launch(permissions(videos || mode != "sync")); return }
-        if (mode == "sync" && battery(ctx) in 0..29 && !approved) { low = true; return }
+    fun start(mode: String, approved: Boolean = false, documents: List<Uri> = emptyList()) {
+        if (busy || loading) return
+        if (drive == null) {
+            if (mode == "manual") error = "Connect and select a writable USB drive."
+            return
+        }
+        val backup = mode == "sync" || mode == "manual"
+        if (backup && drive?.writable != true) { error = "The selected USB drive is read-only."; return }
+        if (mode != "manual" && !mediaGranted(ctx, videos || mode != "sync")) { permission.launch(permissions(videos || mode != "sync")); return }
+        if (backup && battery(ctx) in 0..29 && !approved) { pendingBackup = documents; return }
+        val request = Intent(ctx, TransferService::class.java).putExtra("mode", mode).putExtra("approved", approved)
+        if (documents.isNotEmpty()) {
+            request.clipData = ClipData.newUri(ctx.contentResolver, "Selected files", documents.first()).apply {
+                documents.drop(1).forEach { addItem(ClipData.Item(it)) }
+            }
+            request.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         screen = "progress"
-        runCatching { ctx.startForegroundService(Intent(ctx, TransferService::class.java).putExtra("mode", mode).putExtra("approved", approved)) }.onFailure { error = it.message; screen = "home" }
+        runCatching { ctx.startForegroundService(request) }.onFailure { error = it.message; screen = "home" }
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) start("manual", documents = uris.distinct())
     }
     fun browse(delete: Boolean) {
         if (!mediaGranted(ctx, true)) { permission.launch(permissions(true)); return }
@@ -149,7 +165,7 @@ fun CameraApp() {
             delay(2000)
         }
     }
-    LaunchedEffect(refresh, videos, busy) {
+    LaunchedEffect(refresh, videos, screenshots, busy) {
         if (!busy && mediaGranted(ctx, videos)) {
             stats = null
             val d = withContext(Dispatchers.IO) { e.selectConnected(); e.drive() }
@@ -158,7 +174,7 @@ fun CameraApp() {
                 if (auto && d.writable && autoSeen != e.tree.toString()) {
                     autoSeen = e.tree.toString()
                     if (screen == "home" && battery(ctx) !in 0..29) { start("sync"); return@LaunchedEffect }
-                    else if (screen == "home") low = true
+                    else if (screen == "home") pendingBackup = emptyList()
                 }
                 stats = withContext(Dispatchers.IO) { runCatching { e.stats() }.getOrNull() }
             }
@@ -229,6 +245,15 @@ fun CameraApp() {
                     item { Text("Backup", fontWeight = FontWeight.SemiBold); Panel {
                         Toggle("Include videos", videos, !busy) { videos = it; prefs.edit().putBoolean("videos", it).apply(); if (it && !mediaGranted(ctx,true)) permission.launch(permissions(true)); refresh++ }
                         HorizontalDivider()
+                        Toggle("Include screenshots", screenshots, !busy) {
+                            screenshots = it
+                            prefs.edit().putBoolean("screenshots", it).apply()
+                        }
+                        HorizontalDivider()
+                        Action("+", "Select files manually", "Choose files to back up to USB", drive?.writable == true && !busy && !loading) {
+                            filePicker.launch(arrayOf("*/*"))
+                        }
+                        HorizontalDivider()
                         Toggle("Organize automatically", organize, !busy) { organize = it; prefs.edit().putBoolean("organize", it).apply() }
                         HorizontalDivider()
                         Toggle("Automatic sync", auto, !busy) { auto = it; prefs.edit().putBoolean("auto", it).apply() }
@@ -237,7 +262,7 @@ fun CameraApp() {
                         val options = linkedMapOf("Off" to 0, "Weekly" to 7, "Every 2 weeks" to 14, "Monthly" to 30)
                         Choice("Backup reminder", options.entries.firstOrNull { it.value == reminder }?.key ?: "Off", options.keys.toList()) { reminder = options.getValue(it); prefs.edit().putInt("reminder", reminder).apply(); scheduleReminder(ctx); if (reminder > 0 && Build.VERSION.SDK_INT >= 33 && ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) permission.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) }
                     } }
-                    item { Text("Camera Backup · 1.0.0", style = MaterialTheme.typography.bodySmall) }
+                    item { Text("Camera Backup · 1.1.0", style = MaterialTheme.typography.bodySmall) }
                 }
                 "history" -> {
                     val a = remember(screen, busy) { JSONArray(prefs.getString("history", "[]")) }
@@ -249,6 +274,7 @@ fun CameraApp() {
                                 Text(r.optString("status"), fontWeight = FontWeight.SemiBold, color = if (r.optString("status") == "Completed") Green else MaterialTheme.colorScheme.error)
                                 Text(dateStr(r.optLong("start")) + " · " + r.optString("drive"))
                                 Text("${r.optInt("photos")} photos · ${r.optInt("videos")} videos · ${sizeStr(r.optLong("bytes"))}")
+                                if (r.optInt("otherFiles") > 0) Text("${r.optInt("otherFiles")} other files")
                                 Text("${r.optInt("success")} verified · ${r.optInt("failed")} failed · ${r.optLong("duration") / 1000}s")
                                 val errors = r.optJSONArray("errors")
                                 if (errors != null && errors.length() > 0) { var expanded by remember { mutableStateOf(false) }; TextButton(onClick = { expanded = !expanded }) { Text("Failed file details") }; if (expanded) for (j in 0 until errors.length()) Text(errors.getString(j), style = MaterialTheme.typography.bodySmall) }
@@ -314,7 +340,18 @@ fun CameraApp() {
                 }
             }
         }
-        if (low) AlertDialog(onDismissRequest = { low = false }, title = { Text("Low battery") }, text = { Text("Your battery is below 30%. We recommend charging your phone before starting the backup.") }, confirmButton = { TextButton(onClick = { low = false; start("sync", true) }) { Text("Continue anyway") } }, dismissButton = { TextButton(onClick = { low = false }) { Text("Cancel") } })
+        pendingBackup?.let { documents ->
+            AlertDialog(
+                onDismissRequest = { pendingBackup = null },
+                title = { Text("Low battery") },
+                text = { Text("Your battery is below 30%. We recommend charging your phone before starting the backup.") },
+                confirmButton = { TextButton(onClick = {
+                    pendingBackup = null
+                    start(if (documents.isEmpty()) "sync" else "manual", approved = true, documents = documents)
+                }) { Text("Continue anyway") } },
+                dismissButton = { TextButton(onClick = { pendingBackup = null }) { Text("Cancel") } },
+            )
+        }
         error?.let { msg -> AlertDialog(onDismissRequest = { error = null }, title = { Text("Camera Backup") }, text = { Text(msg) }, confirmButton = { TextButton(onClick = { error = null }) { Text("OK") } }) }
     }
 }

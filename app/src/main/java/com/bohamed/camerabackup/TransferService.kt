@@ -30,9 +30,10 @@ class TransferService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (job?.isActive == true) return START_NOT_STICKY
         val mode = intent?.getStringExtra("mode") ?: "sync"
-        if (mode == "sync" && battery(this) in 0..29 && intent?.getBooleanExtra("approved", false) != true) {
+        if ((mode == "sync" || mode == "manual") && battery(this) in 0..29 && intent?.getBooleanExtra("approved", false) != true) {
             notifyAction(this, "Low battery", "Charge your phone before starting backup."); stopSelf(); return START_NOT_STICKY
         }
+        val documents = intent?.clipData?.let { clips -> (0 until clips.itemCount).mapNotNull { clips.getItemAt(it).uri } }.orEmpty()
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("backup", "Camera Backup", NotificationManager.IMPORTANCE_LOW))
         fun notification(p: Progress?) = Notification.Builder(this, "backup").setSmallIcon(android.R.drawable.ic_menu_upload).setContentTitle(p?.title ?: "Camera Backup").setContentText(p?.current ?: "Preparing transfer").setProgress(p?.total ?: 0, p?.done ?: 0, p?.total == null || p.total == 0).setOngoing(true).setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
@@ -65,6 +66,10 @@ class TransferService : Service() {
                 when (mode) {
                     "verify" -> engine.verify(check, report)
                     "restore" -> engine.restore(Transfer.restoreSelection, check, report)
+                    "manual" -> {
+                        check(documents.isNotEmpty()) { "No files selected" }
+                        if (engine.sync(check, report, documents).status == "Completed") scheduleReminder(this@TransferService)
+                    }
                     else -> engine.sync(check, report).also { if (it.status == "Completed") scheduleReminder(this@TransferService) }
                 }
             } catch(e: Exception) {
