@@ -86,7 +86,16 @@ jobs:
           export CB_KEY_PASSWORD="${!signing_password_variable}"
           unset CB_KEY_PASSWORD_TRIMMED
           bash gradlew :app:test :app:assembleRelease --build-cache
-          find app/build/test-results -name 'TEST-com.bohamed.camerabackup.HashTest.xml' | grep HashTest
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          suites = [ElementTree.parse(path).getroot()
+                    for path in Path("app/build/test-results").rglob("TEST-*.xml")]
+          names = {suite.get("name", "").rsplit(".", 1)[-1] for suite in suites}
+          assert {"HashTest", "BackupCandidatesTest"} <= names
+          for key in ("tests", "failures", "errors", "skipped"):
+              print(f"{key}: {sum(int(suite.get(key, 0)) for suite in suites)}")
+          PYTEST
           tools="$ANDROID_HOME/build-tools/36.0.0"
           apk=app/build/outputs/apk/release/app-release.apk
           verification="$("$tools/apksigner" verify --verbose --print-certs "$apk")"
@@ -94,12 +103,20 @@ jobs:
           expected="$(keytool -exportcert -keystore "$CB_KEYSTORE" -alias camera-backup -storepass:env CB_STORE_PASSWORD | sha256sum | cut -d' ' -f1)"
           actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$verification")"
           test "$actual" = "$expected"
+          test "$actual" = 13cb99075f94aca1c3a2c62258ddbb2583a5da3d523bc1f60fc4003c7bec2919
+          test -s app/build/outputs/mapping/release/mapping.txt
           package="$("$tools/aapt" dump badging "$apk" | sed -n '/^package: /p')"
           printf '%s\n' "$package"
-          grep -F "name='com.bohamed.camerabackup' versionCode='2' versionName='1.1.0'" <<< "$package"
-          cp "$apk" CameraBackup-V1.1.0.apk
+          grep -F "name='com.bohamed.camerabackup' versionCode='4' versionName='1.1.2'" <<< "$package"
+          if "$tools/aapt" dump permissions "$apk" | grep 'android.permission.INTERNET'; then
+            echo "::error::The APK requests internet permission."
+            exit 1
+          fi
+          wc -c < "$apk"
+          sha256sum "$apk"
+          cp "$apk" CameraBackup-V1.1.2.apk
       - uses: actions/upload-artifact@v4
         with:
           name: CameraBackup-release
-          path: CameraBackup-V1.1.0.apk
+          path: CameraBackup-V1.1.2.apk
           if-no-files-found: error

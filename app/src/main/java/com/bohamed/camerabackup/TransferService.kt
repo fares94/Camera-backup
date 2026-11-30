@@ -5,6 +5,8 @@ import android.content.*
 import android.os.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import android.Manifest
 import android.content.pm.PackageManager
 
@@ -12,7 +14,7 @@ object Transfer {
     val progress = MutableStateFlow<Progress?>(null)
     val busy = MutableStateFlow(false)
     val paused = MutableStateFlow(false)
-    @Volatile var cancel = false
+    val cancelled = MutableStateFlow(false)
     @Volatile var restoreSelection = emptyList<Media>()
 }
 fun battery(context: Context): Int = context.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -38,29 +40,44 @@ class TransferService : Service() {
         nm.createNotificationChannel(NotificationChannel("backup", "Camera Backup", NotificationManager.IMPORTANCE_LOW))
         fun notification(p: Progress?) = Notification.Builder(this, "backup").setSmallIcon(android.R.drawable.ic_menu_upload).setContentTitle(p?.title ?: "Camera Backup").setContentText(p?.current ?: "Preparing transfer").setProgress(p?.total ?: 0, p?.done ?: 0, p?.total == null || p.total == 0).setOngoing(true).setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
         startForeground(51, notification(null))
-        Transfer.cancel = false; Transfer.paused.value = false; Transfer.busy.value = true; Transfer.progress.value = Progress("Preparing")
+        Transfer.cancelled.value = false; Transfer.paused.value = false; Transfer.busy.value = true; Transfer.progress.value = Progress("Preparing")
         job = scope.launch {
-            val engine = BackupEngine(this@TransferService)
+            val application = this@TransferService
+            val engine = BackupEngine(application, BackupEngine(application).tree)
             val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CameraBackup:transfer")
-            wake.acquire(21_600_000L)
+            wake.setReferenceCounted(false)
             var lastDriveCheck = 0L
             val check = {
-                if (Transfer.cancel || !isActive) throw Cancelled()
-                while (Transfer.paused.value) {
+                if (Transfer.cancelled.value || !isActive) throw Cancelled()
+                if (Transfer.paused.value) {
                     if (wake.isHeld) wake.release()
-                    if (Transfer.cancel || !isActive) throw Cancelled()
-                    Thread.sleep(100)
+                    runBlocking {
+                        combine(Transfer.paused, Transfer.cancelled) { paused, cancelled -> !paused || cancelled }.first { it }
+                    }
+                    if (Transfer.cancelled.value || !isActive) throw Cancelled()
+                    lastDriveCheck = 0
                 }
                 if (!wake.isHeld) wake.acquire(21_600_000L)
-                if (SystemClock.elapsedRealtime() - lastDriveCheck > 300L) {
-                    if (engine.drive() == null) throw IllegalStateException("USB disconnected")
-                    lastDriveCheck = SystemClock.elapsedRealtime()
+                val now = SystemClock.elapsedRealtime()
+                if (lastDriveCheck == 0L || now - lastDriveCheck >= 1000L) {
+                    check(engine.connected()) { "USB disconnected" }
+                    lastDriveCheck = now
                 }
             }
+            var latest = Progress("Preparing")
+            var lastUpdate = 0L
             var lastNotify = 0L
             val report: (Progress) -> Unit = { p ->
-                Transfer.progress.value = p
-                if (SystemClock.elapsedRealtime() - lastNotify > 1000) { nm.notify(51, notification(p)); lastNotify = SystemClock.elapsedRealtime() }
+                latest = p
+                val now = SystemClock.elapsedRealtime()
+                if (p.status != "Running" || now - lastUpdate >= 200L) {
+                    Transfer.progress.value = p
+                    lastUpdate = now
+                }
+                if (now - lastNotify >= 1000L) {
+                    nm.notify(51, notification(p))
+                    lastNotify = now
+                }
             }
             try {
                 when (mode) {
@@ -73,29 +90,44 @@ class TransferService : Service() {
                     else -> engine.sync(check, report).also { if (it.status == "Completed") scheduleReminder(this@TransferService) }
                 }
             } catch(e: Exception) {
-                val p = Transfer.progress.value ?: Progress()
+                val p = latest
                 report(p.copy(status = if (e is Cancelled) "Cancelled" else "Interrupted", errors = p.errors + (e.message ?: "Transfer failed")))
             } finally {
                 if (wake.isHeld) wake.release()
-                Transfer.busy.value = false; Transfer.paused.value = false
-                stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
-                notifyAction(this@TransferService, "Camera Backup", Transfer.progress.value?.status ?: "Finished")
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    Transfer.restoreSelection = emptyList()
+                    Transfer.busy.value = false
+                    Transfer.paused.value = false
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    notifyAction(this@TransferService, "Camera Backup", Transfer.progress.value?.status ?: "Finished")
+                }
             }
         }
         return START_NOT_STICKY
     }
-    override fun onDestroy() { Transfer.cancel = true; scope.cancel(); super.onDestroy() }
-    override fun onTimeout(startId: Int, fgsType: Int) { Transfer.cancel = true; stopSelf() }
+    override fun onDestroy() { Transfer.cancelled.value = true; scope.cancel(); super.onDestroy() }
+    override fun onTimeout(startId: Int, fgsType: Int) { Transfer.cancelled.value = true; stopSelf() }
 }
 class DriveReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val engine = BackupEngine(context)
-        if (intent.action == Intent.ACTION_MEDIA_MOUNTED && !Transfer.busy.value && engine.prefs.getBoolean("auto", true) && engine.selectConnected()) {
-            if (engine.drive()?.writable == true && battery(context) !in 0..29 && mediaGranted(context, engine.prefs.getBoolean("videos", false))) {
-                val started = runCatching { context.startForegroundService(Intent(context, TransferService::class.java).putExtra("mode", "sync")) }.isSuccess
-                if (started) return
+        if (intent.action != Intent.ACTION_MEDIA_MOUNTED || Transfer.busy.value) return
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val engine = BackupEngine(context)
+                if (!engine.prefs.getBoolean("auto", true)) return@launch
+                val drive = engine.selectConnected() ?: return@launch
+                if (Transfer.busy.value) return@launch
+                val low = battery(context) in 0..29
+                if (drive.writable && !low && mediaGranted(context, engine.prefs.getBoolean("videos", false))) {
+                    val started = runCatching { context.startForegroundService(Intent(context, TransferService::class.java).putExtra("mode", "sync")) }.isSuccess
+                    if (started) return@launch
+                }
+                notifyAction(context, if (low) "Low battery" else "USB drive connected", "Open Camera Backup to sync new camera media.")
+            } finally {
+                pending.finish()
             }
-            notifyAction(context, if (battery(context) in 0..29) "Low battery" else "USB drive connected", "Open Camera Backup to sync new camera media.")
         }
     }
 }

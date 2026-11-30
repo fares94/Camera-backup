@@ -23,25 +23,33 @@ data class Drive(val name: String, val total: Long?, val free: Long?, val writab
 data class Stats(val backedPhotos: Int, val newPhotos: Int, val backedVideos: Int, val newVideos: Int)
 data class Progress(val title: String = "", val current: String = "", val done: Int = 0, val total: Int = 0, val bytes: Long = 0, val totalBytes: Long = 0, val verified: Int = 0, val failed: Int = 0, val started: Long = System.currentTimeMillis(), val status: String = "Running", val errors: List<String> = emptyList(), val copied: Int = 0)
 class Cancelled : Exception("Cancelled")
-class BackupEngine(val context: Context) {
+class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
     private val cr = context.contentResolver
     val prefs = context.getSharedPreferences("backup", Context.MODE_PRIVATE)
     var tree: Uri?
-        get() = prefs.getString("tree", null)?.let(Uri::parse)
+        get() = pinnedTree ?: prefs.getString("tree", null)?.let(Uri::parse)
         set(value) { prefs.edit().putString("tree", value?.toString()).apply() }
+    private fun mountedVolume(t: Uri) = context.getSystemService(StorageManager::class.java).storageVolumes.firstOrNull {
+        it.uuid.equals(Docs.getTreeDocumentId(t).substringBefore(':'), true) && it.isRemovable &&
+            (it.state == Environment.MEDIA_MOUNTED || it.state == Environment.MEDIA_MOUNTED_READ_ONLY)
+    }
+    fun connected(): Boolean = tree?.let { runCatching { mountedVolume(it) != null }.getOrDefault(false) } == true
+
+    private fun freeSpace(): Long? = tree?.let(::mountedVolume)?.directory?.let {
+        it.usableSpace.takeIf { _ -> it.totalSpace > 0 }
+    }
+
     fun drive(): Drive? {
         val t = tree ?: return null
         val volumeId = runCatching { Docs.getTreeDocumentId(t).substringBefore(':') }.getOrNull() ?: return null
-        val volume = context.getSystemService(StorageManager::class.java).storageVolumes.firstOrNull {
-            it.uuid.equals(volumeId, true) && it.isRemovable && (it.state == Environment.MEDIA_MOUNTED || it.state == Environment.MEDIA_MOUNTED_READ_ONLY)
-        } ?: return null
-        if (cr.persistedUriPermissions.none { it.uri == t && it.isReadPermission }) return null
+        val volume = mountedVolume(t) ?: return null
+        val permissions = cr.persistedUriPermissions.firstOrNull { it.uri == t && it.isReadPermission } ?: return null
         val directory = volume.directory
         val fat32 = runCatching { java.io.File("/proc/mounts").useLines { lines -> lines.any { line ->
             val parts = line.split(' ')
-            parts.size > 2 && parts[2] == "vfat" && parts[1].substringAfterLast('/') == volumeId
+            parts.size > 2 && parts[2] == "vfat" && parts[1].substringAfterLast('/').equals(volumeId, true)
         } } }.getOrDefault(false)
-        return Drive(volume.getDescription(context), directory?.totalSpace?.takeIf { it > 0 }, directory?.usableSpace?.takeIf { directory.totalSpace > 0 }, volume.state == Environment.MEDIA_MOUNTED && cr.persistedUriPermissions.any { it.uri == t && it.isWritePermission }, fat32)
+        return Drive(volume.getDescription(context), directory?.totalSpace?.takeIf { it > 0 }, directory?.usableSpace?.takeIf { directory.totalSpace > 0 }, volume.state == Environment.MEDIA_MOUNTED && permissions.isWritePermission, fat32)
     }
     fun root(): Uri {
         val t = tree ?: error("Select a USB destination")
@@ -56,15 +64,15 @@ class BackupEngine(val context: Context) {
         tree = t
         prefs.edit().putStringSet("drives", (prefs.getStringSet("drives", emptySet()) ?: emptySet()) + t.toString()).apply()
     }
-    fun selectConnected(): Boolean {
-        if (drive() != null) return true
+    fun selectConnected(): Drive? {
+        drive()?.let { return it }
         val previous = tree
         for (s in prefs.getStringSet("drives", emptySet()).orEmpty()) {
             tree = Uri.parse(s)
-            if (drive() != null) return true
+            drive()?.let { return it }
         }
         tree = previous
-        return false
+        return null
     }
     fun phone(
         includeVideos: Boolean = prefs.getBoolean("videos", false),
@@ -116,11 +124,13 @@ class BackupEngine(val context: Context) {
         return children(r).firstOrNull { it.name == "Camera Backup" && it.mime == Docs.Document.MIME_TYPE_DIR }?.uri
             ?: if (create) folder(r, "Camera Backup") else error("No Camera Backup folder")
     }
-    fun usb(includeManual: Boolean = false): List<Media> {
+    fun usb(includeManual: Boolean = false, checkpoint: () -> Unit = {}): List<Media> {
         val r = try { backupRoot(false) } catch (e: IllegalStateException) { if (e.message == "No Camera Backup folder") return emptyList() else throw e }
         val out = mutableListOf<Media>()
         fun scan(dir: Uri, path: String, manual: Boolean = false) {
+            checkpoint()
             for (d in children(dir)) {
+                checkpoint()
                 if (d.name.startsWith(".cb-") && d.name.endsWith(".cbpartial")) continue
                 if (!manual && (d.name.startsWith(".cb-") || d.name == "CameraBackupIndex" || d.name.endsWith(".cbpartial"))) continue
                 if (d.mime == Docs.Document.MIME_TYPE_DIR) scan(d.uri, path + d.name + "/", manual || (path.isEmpty() && d.name == "Manually selected files"))
@@ -135,148 +145,224 @@ class BackupEngine(val context: Context) {
     }
     fun sourceUri(m: Media): Uri = if (!m.manual && m.uri.authority == "media") MediaStore.setRequireOriginal(m.uri) else m.uri
     private fun input(m: Media): InputStream = cr.openInputStream(sourceUri(m)) ?: error("Unable to read ${m.name}")
-    fun hash(m: Media, checkpoint: () -> Unit = {}): String = input(m).use { sha256(it, checkpoint) }
-    fun index(checkpoint: () -> Unit = {}): Map<String, List<Media>> {
-        val map = mutableMapOf<String, MutableList<Media>>()
-        for (m in usb(includeManual = true)) { checkpoint(); val h = hash(m, checkpoint); map.getOrPut(h) { mutableListOf() }.add(m) }
-        return map
-    }
-    fun eligible(includeVideos: Boolean = true, checkpoint: () -> Unit = {}): List<Verified> {
-        val index = index(checkpoint)
-        return phone(includeVideos).mapNotNull { p ->
+    private fun hash(m: Media, checkpoint: () -> Unit, buffer: ByteArray): String =
+        input(m).use { stream -> streamDigest(stream, buffer, checkpoint) }
+
+    fun eligible(includeVideos: Boolean = true, checkpoint: () -> Unit = {}): List<Verified> =
+        eligible(phone(includeVideos), checkpoint)
+
+    private fun eligible(files: List<Media>, checkpoint: () -> Unit): List<Verified> {
+        val index = BackupCandidates(usb(includeManual = true, checkpoint = checkpoint), Media::size)
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        return files.mapNotNull { file ->
             checkpoint()
-            val h = hash(p, checkpoint)
-            index[h]?.firstOrNull { it.size == p.size }?.let { Verified(p, it, h) }
+            if (!index.hasCandidates(file.size)) return@mapNotNull null
+            val digest = hash(file, checkpoint, buffer)
+            index.find(file.size, digest) { hash(it, checkpoint, buffer) }?.let { Verified(file, it, digest) }
         }
     }
-    fun recheck(selected: List<Verified>): List<Uri> {
+    fun recheck(selected: List<Verified>, checkpoint: () -> Unit = {}): List<Uri> {
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
         check(drive() != null) { "USB disconnected" }
         val current = phone(true).associateBy { it.uri }
         return selected.mapNotNull { v ->
             val p = current[v.phone.uri] ?: return@mapNotNull null
-            if (hash(p) == v.hash && hash(v.usb) == v.hash && drive() != null) p.uri else null
+            if (tree?.let(Docs::getTreeDocumentId) != Docs.getTreeDocumentId(v.usb.uri)) return@mapNotNull null
+            if (hash(p, checkpoint, buffer) == v.hash && hash(v.usb, checkpoint, buffer) == v.hash && connected()) p.uri else null
         }.also { check(drive() != null) { "USB disconnected" } }
     }
-    fun stats(): Stats {
+    fun stats(checkpoint: () -> Unit = {}): Stats {
         val all = phone()
-        val matches = if (drive() != null) eligible(prefs.getBoolean("videos", false)).map { it.phone.uri }.toSet() else emptySet()
+        val matches = if (drive() != null) eligible(all, checkpoint).map { it.phone.uri }.toSet() else emptySet()
         return Stats(all.count { !it.video && it.uri in matches }, all.count { !it.video && it.uri !in matches }, all.count { it.video && it.uri in matches }, all.count { it.video && it.uri !in matches })
     }
-    private fun journal(m: Media, h: String, path: String, capture: Long, verified: Boolean = true) {
-        val dir = folder(backupRoot(true), "CameraBackupIndex")
+    private fun journal(dir: Uri, m: Media, h: String, path: String, capture: Long, verified: Boolean = true) {
         val json = JSONObject().put("schemaVersion", 1).put("name", m.name).put("relativePath", path).put("size", m.size).put("sha256", h).put("captureDate", capture).put("backupTimestamp", System.currentTimeMillis()).put("verified", verified)
         val tmp = Docs.createDocument(cr, dir, "application/octet-stream", ".cb-${UUID.randomUUID()}.cbpartial") ?: error("Cannot create manifest record")
-        cr.openOutputStream(tmp, "w")!!.use { it.write(json.toString().toByteArray()) }
-        check(Docs.renameDocument(cr, tmp, "${UUID.randomUUID()}.json") != null) { "Manifest update failed" }
+        try {
+            cr.openOutputStream(tmp, "w")!!.use { it.write(json.toString().toByteArray()) }
+            check(Docs.renameDocument(cr, tmp, "${UUID.randomUUID()}.json") != null) { "Manifest update failed" }
+        } catch (e: Exception) {
+            runCatching { Docs.deleteDocument(cr, tmp) }
+            throw e
+        }
     }
-    fun manifest(): List<JSONObject> {
+    private fun manifest(checkpoint: () -> Unit = {}): List<JSONObject> {
         val r = try { backupRoot(false) } catch (_: Exception) { return emptyList() }
         val dir = children(r).firstOrNull { it.name == "CameraBackupIndex" } ?: return emptyList()
+        val buffer = CharArray(8192)
         return children(dir.uri).filter { it.name.endsWith(".json") }.mapNotNull { d ->
-            runCatching { cr.openInputStream(d.uri)!!.bufferedReader().use { JSONObject(it.readText()) }.also { check(it.getInt("schemaVersion") == 1) } }.getOrNull()
+            checkpoint()
+            runCatching {
+                cr.openInputStream(d.uri)!!.bufferedReader().use { reader ->
+                    var count = 0
+                    while (count < buffer.size) {
+                        val read = reader.read(buffer, count, buffer.size - count)
+                        if (read < 0) break
+                        count += read
+                    }
+                    check(count < buffer.size) { "Oversized index record" }
+                    JSONObject(String(buffer, 0, count)).also { check(it.getInt("schemaVersion") == 1) }
+                }
+            }.getOrNull()
         }.sortedByDescending { it.optLong("backupTimestamp") }
     }
-    private fun destination(m: Media): Pair<Uri, String> {
-        if (m.manual) {
-            val dir = folder(backupRoot(true), "Manually selected files")
-            val documents = children(dir)
-            if (documents.none { it.name.equals(m.name, true) }) return dir to "Manually selected files/"
-            val subfolder = uniqueName("Files", documents.map { it.name }.toSet())
-            return folder(dir, subfolder) to "Manually selected files/$subfolder/"
+    private inner class Destination {
+        val folders = mutableMapOf<String, Uri>()
+        val names = mutableMapOf<Uri, MutableSet<String>>()
+        val root by lazy { backupRoot(true) }
+        val journal by lazy { folder(root, "CameraBackupIndex") }
+        private val device by lazy {
+            (android.provider.Settings.Global.getString(cr, "device_name") ?: Build.MODEL)
+                .replace(Regex("[/\\\\:]"), "_").take(80).ifBlank { "Android" }
         }
-        val r = backupRoot(true)
-        if (!prefs.getBoolean("organize", true)) return r to ""
-        val device = (android.provider.Settings.Global.getString(context.contentResolver, "device_name") ?: Build.MODEL).replace(Regex("[/\\\\:]"), "_").take(80).ifBlank { "Android" }
-        val date = Date(m.date.takeIf { it > 0 } ?: System.currentTimeMillis())
-        val year = SimpleDateFormat("yyyy", Locale.US).format(date)
-        val month = SimpleDateFormat("MMMM", Locale.US).format(date)
-        return folder(folder(folder(r, device), year), month) to "$device/$year/$month/"
-    }
-    private fun copy(m: Media, target: Uri, checkpoint: () -> Unit, bytes: (Long) -> Unit): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        input(m).use { src ->
-            cr.openOutputStream(target, "w")!!.use { dst ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    checkpoint()
-                    val n = src.read(buffer)
-                    if (n < 0) break
-                    dst.write(buffer, 0, n); digest.update(buffer, 0, n); bytes(n.toLong())
-                }
-                dst.flush()
+        private val organized = prefs.getBoolean("organize", true)
+        private val yearFormat = SimpleDateFormat("yyyy", Locale.US)
+        private val monthFormat = SimpleDateFormat("MMMM", Locale.US)
+
+        private fun directory(path: String): Uri {
+            if (path.isEmpty()) return root
+            return folders.getOrPut(path) {
+                val relative = path.dropLast(1)
+                val parent = directory(relative.substringBeforeLast('/', "").let { if (it.isEmpty()) it else "$it/" })
+                folder(parent, relative.substringAfterLast('/'))
             }
         }
-        return digest.digest().hex()
+
+        private fun namesIn(dir: Uri): MutableSet<String> =
+            names.getOrPut(dir) { children(dir).mapTo(mutableSetOf()) { it.name.lowercase(Locale.ROOT) } }
+
+        fun file(m: Media): Triple<Uri, String, String> {
+            var path = when {
+                m.manual -> "Manually selected files/"
+                !organized -> ""
+                else -> {
+                    val date = Date(m.date.takeIf { it > 0 } ?: System.currentTimeMillis())
+                    "$device/${yearFormat.format(date)}/${monthFormat.format(date)}/"
+                }
+            }
+            var dir = directory(path)
+            if (m.manual && m.name.lowercase(Locale.ROOT) in namesIn(dir)) {
+                val subfolder = availableName("Files", namesIn(dir))
+                namesIn(dir).add(subfolder.lowercase(Locale.ROOT))
+                path += "$subfolder/"
+                dir = directory(path)
+            }
+            return Triple(dir, path, if (m.manual) m.name else availableName(m.name, namesIn(dir)))
+        }
     }
+
+    private fun finalized(uri: Uri, source: Media, path: String): Media {
+        val columns = arrayOf("_display_name", "_size")
+        return cr.query(uri, columns, null, null, null)?.use { cursor ->
+            check(cursor.moveToFirst() && !cursor.isNull(1)) { "Final file not found" }
+            val name = cursor.getString(0)
+            source.copy(uri = uri, name = name, path = path + name, size = cursor.getLong(1))
+        } ?: error("Final file not found")
+    }
+
+    private fun copy(m: Media, target: Uri, buffer: ByteArray, checkpoint: () -> Unit, bytes: (Long) -> Unit): String =
+        input(m).use { src ->
+            val output = cr.openOutputStream(target, "w") ?: error("Unable to open destination")
+            output.use { dst ->
+                streamDigest(src, buffer, checkpoint) { n ->
+                    dst.write(buffer, 0, n)
+                    bytes(n.toLong())
+                }.also { dst.flush() }
+            }
+        }
     fun sync(checkpoint: () -> Unit, report: (Progress) -> Unit, selected: List<Uri>? = null): Progress {
-        val start = System.currentTimeMillis()
-        var p = Progress("Backing up", total = selected?.size ?: 0, started = start)
+        var p = Progress("Backing up", total = selected?.size ?: 0)
         report(p)
-        var photos = 0; var videos = 0; var otherFiles = 0
+        var photos = 0
+        var videos = 0
+        var otherFiles = 0
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        val errors = mutableListOf<String>()
         try {
-            check(drive()?.writable == true) { "USB drive is read-only or unavailable" }
-            val known = index(checkpoint).toMutableMap()
-            val existingRecords = manifest().distinctBy { it.optString("relativePath") }.associateBy { it.optString("relativePath") }
+            val targetDrive = drive()
+            check(targetDrive?.writable == true) { "USB drive is read-only or unavailable" }
+            val destination = Destination()
+            val known = BackupCandidates(usb(includeManual = true, checkpoint = checkpoint), Media::size)
+            val existingRecords by lazy {
+                manifest(checkpoint).distinctBy { it.optString("relativePath") }
+                    .associateByTo(mutableMapOf()) { it.optString("relativePath") }
+            }
+            val writtenRecords = mutableMapOf<String, String>()
             val all = selected?.mapNotNull { uri ->
                 checkpoint()
                 try {
                     pickedMedia(uri)
                 } catch (e: Exception) {
-                    p = p.copy(done = p.done + 1, failed = p.failed + 1, errors = p.errors + (e.message ?: "Unable to read selected file"))
+                    errors.add(e.message ?: "Unable to read selected file")
+                    p = p.copy(done = p.done + 1, failed = p.failed + 1)
                     null
                 }
             } ?: phone()
-            val planned = all.mapNotNull { m ->
-                checkpoint()
-                try {
-                    m to hash(m, checkpoint)
-                } catch (e: Exception) {
-                    if (selected == null || e is Cancelled || drive() == null) throw e
-                    p = p.copy(done = p.done + 1, failed = p.failed + 1, errors = p.errors + "${m.name}: ${e.message}")
-                    null
-                }
-            }
-            p = p.copy(total = selected?.size ?: all.size, totalBytes = planned.filter { (m, h) ->
-                known[h].orEmpty().none { m.size < 0 || it.size == m.size }
-            }.distinctBy { it.second }.sumOf { it.first.size.coerceAtLeast(0) })
+            p = p.copy(total = selected?.size ?: all.size, totalBytes = all.sumOf { it.size.coerceAtLeast(0) })
             report(p)
-            for ((m, h) in planned) {
+            for (m in all) {
                 checkpoint()
-                p = p.copy(current = m.name); report(p)
+                p = p.copy(current = m.name)
+                report(p)
                 var pending: Uri? = null
                 try {
-                    check(hash(m, checkpoint) == h) { "Original changed during backup" }
-                    val match = known[h].orEmpty().firstOrNull { m.size < 0 || it.size == m.size }
+                    val sourceHash = if (known.hasCandidates(m.size)) hash(m, checkpoint, buffer) else null
+                    val match = sourceHash?.let { h -> known.find(m.size, h) { hash(it, checkpoint, buffer) } }
                     if (match != null) {
-                        check(hash(match, checkpoint) == h) { "USB copy changed during backup" }
-                        if (existingRecords[match.path]?.optString("sha256") != h || existingRecords[match.path]?.optBoolean("verified") != true) journal(match, h, match.path, m.date)
-                        p = p.copy(verified = p.verified + 1)
+                        if (writtenRecords[match.path] != sourceHash) {
+                            val record = existingRecords[match.path]
+                            if (record?.optString("sha256") != sourceHash || record?.optBoolean("verified") != true) {
+                                journal(destination.journal, match, checkNotNull(sourceHash), match.path, m.date)
+                            }
+                            writtenRecords[match.path] = checkNotNull(sourceHash)
+                        }
+                        p = p.copy(verified = p.verified + 1, totalBytes = p.totalBytes - m.size.coerceAtLeast(0))
                     } else {
-                        check(drive() != null) { "USB disconnected" }
-                        val free = drive()?.free
+                        val free = freeSpace()
                         check(free == null || free >= m.size) { "Insufficient USB space" }
-                        check(drive()?.fat32 != true || m.size <= 4_294_967_295L) { "File exceeds FAT32 maximum size" }
-                        val (dir, path) = destination(m)
-                        val name = if (m.manual) m.name else uniqueName(m.name, children(dir).map { it.name }.toSet())
-                        val tmp = Docs.createDocument(cr, dir, "application/octet-stream", ".cb-${UUID.randomUUID()}.cbpartial") ?: error("Cannot create temporary file")
+                        val limit = if (targetDrive.fat32) 4_294_967_295L else Long.MAX_VALUE
+                        check(m.size <= limit) { "File exceeds FAT32 maximum size" }
+                        val (dir, path, name) = destination.file(m)
+                        val tmp = Docs.createDocument(cr, dir, "application/octet-stream", ".cb-${UUID.randomUUID()}.cbpartial")
+                            ?: error("Cannot create temporary file")
                         pending = tmp
                         var written = 0L
-                        val copied = copy(m, tmp, checkpoint) { n ->
-                            written += n
-                            p = p.copy(bytes = p.bytes + n, totalBytes = p.totalBytes + if (m.size < 0) n else 0L)
+                        var updateAt = 0L
+                        val previousBytes = p.bytes
+                        val plannedBytes = p.totalBytes
+                        fun updateBytes() {
+                            val copiedBytes = previousBytes + written
+                            p = p.copy(bytes = copiedBytes, totalBytes = maxOf(plannedBytes + if (m.size < 0) written else 0L, copiedBytes))
                             report(p)
                         }
-                        check(copied == h && hash(m.copy(uri = tmp), checkpoint) == h && hash(m, checkpoint) == h) { "Verification failed or original changed" }
-                        check(children(dir).none { it.name.equals(name, true) }) { "Filename conflict" }
+                        val digest = try {
+                            copy(m, tmp, buffer, checkpoint) { n ->
+                                written += n
+                                check(written <= limit) { "File exceeds FAT32 maximum size" }
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                if (now >= updateAt) {
+                                    updateAt = now + 200
+                                    updateBytes()
+                                }
+                            }
+                        } finally {
+                            updateBytes()
+                        }
+                        check((m.size < 0 || written == m.size) && digest == (sourceHash ?: hash(m, checkpoint, buffer))) {
+                            "Original changed during backup"
+                        }
                         val final = Docs.renameDocument(cr, tmp, name) ?: error("Unable to finalize file")
                         pending = final
-                        val actual = children(dir).firstOrNull { Docs.getDocumentId(it.uri) == Docs.getDocumentId(final) } ?: error("Final file not found")
-                        val dest = m.copy(uri = final, name = actual.name, path = path + actual.name, size = actual.size)
-                        check(dest.size == written && (m.size < 0 || dest.size == m.size) &&
-                            (!m.manual || actual.name == m.name) && hash(dest, checkpoint) == h) { "Final verification failed" }
-                        journal(dest, h, dest.path, m.date)
+                        val dest = finalized(final, m, path)
+                        check(dest.size == written && (!m.manual || dest.name == m.name) && hash(dest, checkpoint, buffer) == digest) {
+                            "Final verification failed"
+                        }
+                        journal(destination.journal, dest, digest, dest.path, m.date)
                         pending = null
-                        known[h] = known[h].orEmpty() + dest
+                        destination.names[dir]?.add(dest.name.lowercase(Locale.ROOT))
+                        known.add(dest, digest)
+                        writtenRecords[dest.path] = digest
                         when {
                             m.video -> videos++
                             !m.manual || m.mime.startsWith("image/") -> photos++
@@ -284,59 +370,91 @@ class BackupEngine(val context: Context) {
                         }
                         p = p.copy(verified = p.verified + 1, copied = p.copied + 1)
                     }
-                } catch (e: Cancelled) { throw e } catch (e: Exception) {
-                    p = p.copy(failed = p.failed + 1, errors = p.errors + "${m.name}: ${e.message}")
-                    if (drive() == null) throw e
+                } catch (e: Cancelled) {
+                    throw e
+                } catch (e: Exception) {
+                    errors.add("${m.name}: ${e.message}")
+                    p = p.copy(failed = p.failed + 1)
+                    if (!connected()) throw e
                 } finally {
                     pending?.let { runCatching { Docs.deleteDocument(cr, it) } }
                 }
-                p = p.copy(done = p.done + 1); report(p)
+                p = p.copy(done = p.done + 1)
+                report(p)
             }
             p = p.copy(status = if (p.failed == 0) "Completed" else "Failed")
-        } catch (_: Cancelled) { p = p.copy(status = "Cancelled") }
-        catch (e: Exception) { p = p.copy(status = "Interrupted", errors = p.errors + (e.message ?: "USB unavailable")) }
+        } catch (_: Cancelled) {
+            p = p.copy(status = "Cancelled")
+        } catch (e: Exception) {
+            errors.add(e.message ?: "USB unavailable")
+            p = p.copy(status = "Interrupted")
+        }
+        p = p.copy(errors = errors.toList())
         if (p.status == "Completed") prefs.edit().putLong("last", System.currentTimeMillis()).apply()
         saveHistory(p, photos, videos, otherFiles)
         report(p)
         return p
     }
     fun verify(checkpoint: () -> Unit, report: (Progress) -> Unit): Progress {
-        val files = usb(includeManual = true); val records = manifest().distinctBy { it.optString("relativePath") }
+        val files = usb(includeManual = true, checkpoint = checkpoint)
+        val records = manifest(checkpoint).distinctBy { it.optString("relativePath") }
+        val paths = records.mapTo(hashSetOf()) { it.optString("relativePath") }
         val map = files.associateBy { it.path }
-        var p = Progress("Verifying backup", total = records.size + files.count { f -> records.none { it.optString("relativePath") == f.path } })
+        val unrecorded = files.filter { it.path !in paths }
+        val originals by lazy { BackupCandidates(phone(true), Media::size) }
+        val indexFolder by lazy { folder(backupRoot(true), "CameraBackupIndex") }
+        val writable = drive()?.writable == true
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        val errors = mutableListOf<String>()
+        var p = Progress("Verifying backup", total = records.size + unrecorded.size)
         for (r in records) {
             checkpoint()
-            val path = r.optString("relativePath"); val m = map[path]
-            val ok = m != null && r.optBoolean("verified") && runCatching { hash(m, checkpoint) == r.getString("sha256") && m.size == r.getLong("size") }.getOrDefault(false)
-            p = p.copy(current = path, done = p.done + 1, verified = p.verified + if (ok) 1 else 0, failed = p.failed + if (ok) 0 else 1, errors = if (ok) p.errors else p.errors + "$path: missing or changed"); report(p)
+            val path = r.optString("relativePath")
+            val m = map[path]
+            val ok = try {
+                m != null && r.optBoolean("verified") && m.size == r.getLong("size") && hash(m, checkpoint, buffer) == r.getString("sha256")
+            } catch (e: Cancelled) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (!ok) errors.add("$path: missing or changed")
+            p = p.copy(current = path, done = p.done + 1, verified = p.verified + if (ok) 1 else 0, failed = p.failed + if (ok) 0 else 1)
+            report(p)
         }
-        for (m in files.filter { f -> records.none { it.optString("relativePath") == f.path } }) {
+        for (m in unrecorded) {
             checkpoint()
-            val h = hash(m, checkpoint)
-            val matching = phone(true).filter { it.size == m.size }.any { hash(it, checkpoint) == h }
-            if (drive()?.writable == true) journal(m, h, m.path, m.date, matching)
-            p = p.copy(current = m.path, done = p.done + 1, verified = p.verified + if (matching) 1 else 0, failed = p.failed + if (matching) 0 else 1, errors = if (matching) p.errors else p.errors + "${m.path}: no trusted reference"); report(p)
+            val h = hash(m, checkpoint, buffer)
+            val matching = originals.find(m.size, h) { hash(it, checkpoint, buffer) } != null
+            if (writable) journal(indexFolder, m, h, m.path, m.date, matching)
+            if (!matching) errors.add("${m.path}: no trusted reference")
+            p = p.copy(current = m.path, done = p.done + 1, verified = p.verified + if (matching) 1 else 0, failed = p.failed + if (matching) 0 else 1)
+            report(p)
         }
+        p = p.copy(errors = errors.toList())
         return p.copy(status = if (p.failed == 0) "Completed" else "Failed").also(report)
     }
     fun restore(files: List<Media>, checkpoint: () -> Unit, report: (Progress) -> Unit): Progress {
-        val originals = phone(true).map { hash(it, checkpoint) }.toMutableSet()
-        val records = manifest().sortedBy { it.optLong("backupTimestamp") }.associateBy { it.optString("relativePath") }
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        val phoneFiles = phone(true)
+        val originals = BackupCandidates(phoneFiles, Media::size)
+        val names = phoneFiles.mapTo(mutableSetOf()) { it.name.lowercase(Locale.ROOT) }
+        val records = manifest(checkpoint).distinctBy { it.optString("relativePath") }.associateBy { it.optString("relativePath") }
         var p = Progress("Restoring", total = files.size, totalBytes = files.sumOf { it.size })
         for (m in files) {
             checkpoint(); p = p.copy(current = m.name); report(p)
             var pending: Uri? = null
             try {
-                val h = hash(m, checkpoint)
+                val h = hash(m, checkpoint, buffer)
                 check(records[m.path]?.optString("sha256") == h) { "USB file has no valid verification record" }
-                if (h !in originals) {
-                    val name = uniqueName(m.name, phone(true).map { it.name }.toSet())
+                if (originals.find(m.size, h) { hash(it, checkpoint, buffer) } == null) {
+                    val name = availableName(m.name, names)
                     val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, m.mime); put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera/"); put(MediaStore.MediaColumns.IS_PENDING, 1); put("datetaken", records[m.path]?.optLong("captureDate") ?: m.date) }
                     val collection = if (m.video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                     val target = cr.insert(collection, values) ?: error("Cannot create phone file"); pending = target
-                    check(copy(m, target, checkpoint) { n -> p = p.copy(bytes = p.bytes + n); report(p) } == h && hash(m.copy(uri = target), checkpoint) == h) { "Restore validation failed" }
+                    check(copy(m, target, buffer, checkpoint) { n -> p = p.copy(bytes = p.bytes + n); report(p) } == h && hash(m.copy(uri = target), checkpoint, buffer) == h) { "Restore validation failed" }
                     cr.update(target, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
-                    pending = null; originals.add(h); p = p.copy(copied = p.copied + 1)
+                    pending = null; names.add(name.lowercase(Locale.ROOT)); originals.add(m.copy(uri = target), h); p = p.copy(copied = p.copied + 1)
                 }
                 p = p.copy(verified = p.verified + 1)
             } catch (e: Exception) {
@@ -354,16 +472,35 @@ class BackupEngine(val context: Context) {
         prefs.edit().putString("history", a.toString()).apply()
     }
 }
-fun uniqueName(name: String, existing: Set<String>): String {
+fun uniqueName(name: String, existing: Set<String>): String =
+    availableName(name, existing.mapTo(hashSetOf()) { it.lowercase(Locale.ROOT) })
+
+private fun availableName(name: String, names: Set<String>): String {
     var n = name; var i = 1
     val base = name.substringBeforeLast('.', name); val ext = if ('.' in name) "." + name.substringAfterLast('.') else ""
-    val names = existing.map { it.lowercase(Locale.ROOT) }.toHashSet()
     while (n.lowercase(Locale.ROOT) in names) n = "$base (${i++})$ext"
     return n
 }
-fun ByteArray.hex() = joinToString("") { "%02x".format(it.toInt() and 255) }
-fun sha256(input: InputStream, checkpoint: () -> Unit = {}): String {
-    val digest = MessageDigest.getInstance("SHA-256"); val b = ByteArray(256 * 1024)
-    while (true) { checkpoint(); val n = input.read(b); if (n < 0) break; digest.update(b, 0, n) }
-    return digest.digest().hex()
+private const val COPY_BUFFER_SIZE = 256 * 1024
+
+fun sha256(input: InputStream, checkpoint: () -> Unit = {}): String =
+    streamDigest(input, ByteArray(COPY_BUFFER_SIZE), checkpoint)
+
+private fun streamDigest(input: InputStream, buffer: ByteArray, checkpoint: () -> Unit, onRead: (Int) -> Unit = {}): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    while (true) {
+        checkpoint()
+        val count = input.read(buffer)
+        if (count < 0) break
+        digest.update(buffer, 0, count)
+        onRead(count)
+    }
+    val digits = "0123456789abcdef"
+    return buildString(64) {
+        for (byte in digest.digest()) {
+            val value = byte.toInt() and 255
+            append(digits[value ushr 4])
+            append(digits[value and 15])
+        }
+    }
 }

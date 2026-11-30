@@ -8,7 +8,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.storage.StorageManager
+import android.os.storage.StorageVolume
 import android.provider.MediaStore
+import android.util.LruCache
 import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -30,27 +34,39 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.*
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private val thumbnails = ThumbnailCache()
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        thumbnails.evictAll()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { CameraApp() }
+        setContent { CameraApp(this, thumbnails) }
     }
 }
 private val Green = Color(0xFF27834D)
@@ -78,7 +94,7 @@ private fun permissions(video: Boolean): Array<String> {
 fun mediaGranted(c: Context, video: Boolean): Boolean = permissions(video).filter { it != Manifest.permission.POST_NOTIFICATIONS && it != Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED }.all { c.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CameraApp() {
+private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
     val ctx = LocalContext.current
     val e = remember { BackupEngine(ctx) }
     val prefs = e.prefs
@@ -89,30 +105,40 @@ fun CameraApp() {
     var organize by remember { mutableStateOf(prefs.getBoolean("organize", true)) }
     var auto by remember { mutableStateOf(prefs.getBoolean("auto", true)) }
     var reminder by remember { mutableIntStateOf(prefs.getInt("reminder", 0)) }
-    var screen by remember { mutableStateOf("home") }
+    var foreground by remember { mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var screen by rememberSaveable { mutableStateOf("home") }
     var drive by remember { mutableStateOf<Drive?>(null) }
     var stats by remember { mutableStateOf<Stats?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    var driveRefresh by remember { mutableIntStateOf(-1) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var pendingBackup by remember { mutableStateOf<List<Uri>?>(null) }
     var files by remember { mutableStateOf(emptyList<Media>()) }
     var verified by remember { mutableStateOf(emptyList<Verified>()) }
     var selected by remember { mutableStateOf(emptySet<Uri>()) }
-    var deletionRequested by remember { mutableStateOf(emptyList<Uri>()) }
+    var deletionRequested by rememberSaveable { mutableStateOf(arrayListOf<Uri>()) }
     val busy by Transfer.busy.collectAsState()
-    val paused by Transfer.paused.collectAsState()
-    val progress by Transfer.progress.collectAsState()
     var autoSeen by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh++ }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) runCatching { e.authorize(uri); autoSeen = null; refresh++ }.onFailure { error = it.message }
+        if (uri != null) scope.launch {
+            try {
+                withContext(Dispatchers.IO) { e.authorize(uri) }
+                autoSeen = null
+                refresh++
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                error = ex.message
+            }
+        }
     }
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         scope.launch {
             val remaining = withContext(Dispatchers.IO) { runCatching { e.phone(true).map { it.uri }.toSet() }.getOrNull() }
             error = if (result.resultCode != Activity.RESULT_OK) "Deletion cancelled." else if (remaining == null) "Deletion result could not be verified." else "${deletionRequested.count { it !in remaining }} of ${deletionRequested.size} selected files deleted."
-            deletionRequested = emptyList(); screen = "home"; refresh++
+            deletionRequested = arrayListOf(); screen = "home"; refresh++
         }
     }
     fun start(mode: String, approved: Boolean = false, documents: List<Uri> = emptyList()) {
@@ -127,7 +153,7 @@ fun CameraApp() {
         if (backup && battery(ctx) in 0..29 && !approved) { pendingBackup = documents; return }
         val request = Intent(ctx, TransferService::class.java).putExtra("mode", mode).putExtra("approved", approved)
         if (documents.isNotEmpty()) {
-            request.clipData = ClipData.newUri(ctx.contentResolver, "Selected files", documents.first()).apply {
+            request.clipData = ClipData.newRawUri("Selected files", documents.first()).apply {
                 documents.drop(1).forEach { addItem(ClipData.Item(it)) }
             }
             request.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -140,47 +166,88 @@ fun CameraApp() {
     }
     fun browse(delete: Boolean) {
         if (!mediaGranted(ctx, true)) { permission.launch(permissions(true)); return }
-        loading = true; screen = if (delete) "delete" else "restore"; files = emptyList(); selected = emptySet()
-        scope.launch {
-            try {
-                if (delete) {
-                    verified = withContext(Dispatchers.IO) { e.eligible(true) }
-                    files = verified.map { it.phone }
-                } else files = withContext(Dispatchers.IO) { e.usb() }
-            } catch (ex: Exception) { error = ex.message; screen = "home" }
-            finally { loading = false }
+        screen = if (delete) "delete" else "restore"
+    }
+    LaunchedEffect(screen) {
+        if (screen != "delete" && screen != "restore") return@LaunchedEffect
+        loading = true
+        files = emptyList()
+        selected = emptySet()
+        thumbnails.evictAll()
+        try {
+            if (screen == "delete") {
+                verified = withContext(Dispatchers.IO) { e.eligible(true) { ensureActive() } }
+                files = verified.map { it.phone }
+            } else {
+                files = withContext(Dispatchers.IO) { e.usb(checkpoint = { ensureActive() }) }
+            }
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            error = ex.message
+            screen = "home"
+        } finally {
+            loading = false
         }
     }
     LaunchedEffect(Unit) {
         if (!mediaGranted(ctx, videos)) permission.launch(permissions(videos))
-        scheduleReminder(ctx)
-        while (true) {
-            if (!busy) {
-                val d = withContext(Dispatchers.IO) { e.selectConnected(); e.drive() }
-                val old = drive
-                drive = d
-                if (old?.name != d?.name || (old == null) != (d == null)) refresh++
-                if (d == null) autoSeen = null
-            }
-            delay(2000)
-        }
+        withContext(Dispatchers.IO) { scheduleReminder(ctx) }
     }
-    LaunchedEffect(refresh, videos, screenshots, busy) {
-        if (!busy && mediaGranted(ctx, videos)) {
-            stats = null
-            val d = withContext(Dispatchers.IO) { e.selectConnected(); e.drive() }
-            drive = d
-            if (d != null) {
-                if (auto && d.writable && autoSeen != e.tree.toString()) {
-                    autoSeen = e.tree.toString()
-                    if (screen == "home" && battery(ctx) !in 0..29) { start("sync"); return@LaunchedEffect }
-                    else if (screen == "home") pendingBackup = emptyList()
+    DisposableEffect(activity) {
+        val storage = activity.getSystemService(StorageManager::class.java)
+        val volumes = object : StorageManager.StorageVolumeCallback() {
+            override fun onStateChanged(volume: StorageVolume) {
+                if (volume.isRemovable) refresh++
+            }
+        }
+        val lifecycle = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    foreground = true
+                    refresh++
                 }
-                stats = withContext(Dispatchers.IO) { runCatching { e.stats() }.getOrNull() }
+                Lifecycle.Event.ON_PAUSE -> foreground = false
+                else -> Unit
+            }
+        }
+        activity.lifecycle.addObserver(lifecycle)
+        storage.registerStorageVolumeCallback(activity.mainExecutor, volumes)
+        onDispose {
+            storage.unregisterStorageVolumeCallback(volumes)
+            activity.lifecycle.removeObserver(lifecycle)
+        }
+    }
+    LaunchedEffect(refresh, foreground, busy) {
+        if (!foreground || busy) return@LaunchedEffect
+        drive = withContext(Dispatchers.IO) {
+            runCatching { e.selectConnected() }.getOrNull()
+        }
+        driveRefresh = refresh
+        if (drive == null) autoSeen = null
+    }
+    LaunchedEffect(refresh, driveRefresh, drive, screen, videos, screenshots, foreground, auto, busy) {
+        val target = drive
+        if (!foreground || busy || driveRefresh != refresh || screen != "home" || target == null || !mediaGranted(ctx, videos)) {
+            stats = null
+            return@LaunchedEffect
+        }
+        if (auto && target.writable && autoSeen != e.tree.toString()) {
+            autoSeen = e.tree.toString()
+            if (battery(ctx) !in 0..29) { start("sync"); return@LaunchedEffect }
+            pendingBackup = emptyList()
+        }
+        stats = null
+        stats = withContext(Dispatchers.IO) {
+            try {
+                e.stats { ensureActive() }
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                null
             }
         }
     }
-    LaunchedEffect(busy) { if (!busy) refresh++ }
     BackHandler(screen != "home") { screen = "home" }
     val dark = theme == "Dark" || (theme == "Follow system" && isSystemInDarkTheme())
     SideEffect { (ctx as? Activity)?.window?.let { w -> androidx.core.view.WindowCompat.getInsetsController(w, w.decorView).apply { isAppearanceLightStatusBars = !dark; isAppearanceLightNavigationBars = !dark } } }
@@ -262,7 +329,7 @@ fun CameraApp() {
                         val options = linkedMapOf("Off" to 0, "Weekly" to 7, "Every 2 weeks" to 14, "Monthly" to 30)
                         Choice("Backup reminder", options.entries.firstOrNull { it.value == reminder }?.key ?: "Off", options.keys.toList()) { reminder = options.getValue(it); prefs.edit().putInt("reminder", reminder).apply(); scheduleReminder(ctx); if (reminder > 0 && Build.VERSION.SDK_INT >= 33 && ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) permission.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) }
                     } }
-                    item { Text("Camera Backup · 1.1.0", style = MaterialTheme.typography.bodySmall) }
+                    item { Text("Camera Backup · 1.1.2", style = MaterialTheme.typography.bodySmall) }
                 }
                 "history" -> {
                     val a = remember(screen, busy) { JSONArray(prefs.getString("history", "[]")) }
@@ -282,7 +349,10 @@ fun CameraApp() {
                         }
                     }
                 }
-                "progress" -> LazyColumn(mod, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                "progress" -> {
+                    val progress by Transfer.progress.collectAsState()
+                    val paused by Transfer.paused.collectAsState()
+                    LazyColumn(mod, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     val p = progress ?: Progress("Preparing")
                     val fraction = if (p.total > 0) p.done.toFloat()/p.total else 0f
                     val seconds = ((System.currentTimeMillis() - p.started) / 1000.0).coerceAtLeast(1.0)
@@ -299,8 +369,9 @@ fun CameraApp() {
                         Text(String.format(Locale.US, "%.2f MB/s", speed / 1e6))
                         if (speed > 0 && busy) Text("Estimated time: ${((p.totalBytes - p.bytes).coerceAtLeast(0) / speed).toLong()} s")
                     } }
-                    item { if (busy) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = { Transfer.paused.value = !paused }, modifier = Modifier.weight(1f)) { Text(if (paused) "Resume" else "Pause") }; OutlinedButton(onClick = { Transfer.cancel = true }, modifier = Modifier.weight(1f)) { Text("Cancel") } } else Button(onClick = { screen = "home"; refresh++ }, modifier = Modifier.fillMaxWidth()) { Text("Done") } }
+                    item { if (busy) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = { Transfer.paused.value = !paused }, modifier = Modifier.weight(1f)) { Text(if (paused) "Resume" else "Pause") }; OutlinedButton(onClick = { Transfer.cancelled.value = true }, modifier = Modifier.weight(1f)) { Text("Cancel") } } else Button(onClick = { screen = "home"; refresh++ }, modifier = Modifier.fillMaxWidth()) { Text("Done") } }
                     items(p.errors) { Text(it, color = MaterialTheme.colorScheme.error) }
+                    }
                 }
                 "delete", "restore" -> Column(mod) {
                     val delete = screen == "delete"
@@ -314,7 +385,7 @@ fun CameraApp() {
                             items(files, key = { it.uri.toString() }) { m ->
                                 val checked = m.uri in selected
                                 Column(Modifier.clickable { selected = if (checked) selected - m.uri else selected + m.uri }) {
-                                    Box { Thumb(m); Checkbox(checked, onCheckedChange = { selected = if (it) selected + m.uri else selected - m.uri }, modifier = Modifier.align(Alignment.TopEnd)) }
+                                    Box { Thumb(m, thumbnails); Checkbox(checked, onCheckedChange = { selected = if (it) selected + m.uri else selected - m.uri }, modifier = Modifier.align(Alignment.TopEnd)) }
                                     Text(m.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
@@ -324,13 +395,19 @@ fun CameraApp() {
                                 loading = true
                                 scope.launch {
                                     try {
-                                        val safe = withContext(Dispatchers.IO) { e.recheck(verified.filter { it.phone.uri in selected }) }
-                                        check(safe.isNotEmpty() && e.drive() != null) { "No selected files remain safely verified." }
-                                        check(safe.size <= 2000) { "Select at most 2,000 files per deletion request." }
-                                        deletionRequested = safe
-                                        val request = MediaStore.createDeleteRequest(ctx.contentResolver, safe)
-                                        check(e.drive() != null) { "USB disconnected" }
+                                        val requested = verified.filter { it.phone.uri in selected }
+                                        val (safe, request) = withContext(Dispatchers.IO) {
+                                            val safe = e.recheck(requested) { ensureActive() }
+                                            check(safe.isNotEmpty() && e.connected()) { "No selected files remain safely verified." }
+                                            check(safe.size <= 2000) { "Select at most 2,000 files per deletion request." }
+                                            val request = MediaStore.createDeleteRequest(ctx.contentResolver, safe)
+                                            check(e.connected()) { "USB disconnected" }
+                                            safe to request
+                                        }
+                                        deletionRequested = ArrayList(safe)
                                         deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                                    } catch (ex: CancellationException) {
+                                        throw ex
                                     } catch (ex: Exception) { error = ex.message }
                                     finally { loading = false }
                                 }
@@ -378,10 +455,38 @@ fun CameraApp() {
     var expanded by remember { mutableStateOf(false) }
     Box { Row(Modifier.fillMaxWidth().clickable { expanded = true }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f)); Text(current + " ▾") }; DropdownMenu(expanded, { expanded = false }) { options.forEach { value -> DropdownMenuItem(text = { Text(value) }, onClick = { change(value); expanded = false }) } } }
 }
-@Composable private fun Thumb(media: Media) {
-    val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, media.uri) { value = withContext(Dispatchers.IO) { runCatching { context.contentResolver.loadThumbnail(media.uri, Size(224, 224), null) }.getOrNull() } }
-    Box(Modifier.fillMaxWidth().aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
-        bitmap?.let { Image(it.asImageBitmap(), media.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Text(if (media.video) "▶" else "Photo")
+private data class ThumbnailKey(val uri: Uri, val modified: Long, val bytes: Long, val pixels: Int)
+
+private class ThumbnailCache : LruCache<ThumbnailKey, Bitmap>(
+    (Runtime.getRuntime().maxMemory() / 64).coerceIn(512 * 1024, 4 * 1024 * 1024).toInt()
+) {
+    override fun sizeOf(key: ThumbnailKey, value: Bitmap): Int = value.allocationByteCount
+}
+
+private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+@Composable private fun Thumb(media: Media, cache: ThumbnailCache) {
+    val resolver = LocalContext.current.contentResolver
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val pixels = with(LocalDensity.current) { maxWidth.roundToPx() }.coerceIn(64, 384)
+        val key = ThumbnailKey(media.uri, media.date, media.size, pixels)
+        val bitmap by produceState<Bitmap?>(cache.get(key), key) {
+            value = cache.get(key) ?: withContext(thumbnailDispatcher) {
+                suspendCancellableCoroutine { continuation ->
+                    val signal = CancellationSignal()
+                    continuation.invokeOnCancellation { signal.cancel() }
+                    val result = runCatching { resolver.loadThumbnail(media.uri, Size(pixels, pixels), signal) }.getOrNull()
+                    if (continuation.isActive) {
+                        if (result != null) cache.put(key, result)
+                        continuation.resume(result)
+                    }
+                }
+            }
+        }
+        bitmap?.let { Image(it.asImageBitmap(), media.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            ?: Text(if (media.video) "▶" else "Photo")
     }
 }
