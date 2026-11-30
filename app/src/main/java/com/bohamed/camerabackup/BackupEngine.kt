@@ -39,8 +39,9 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
         it.usableSpace.takeIf { _ -> it.totalSpace > 0 }
     }
 
-    fun drive(): Drive? {
-        val t = tree ?: return null
+    fun drive(): Drive? = tree?.let(::drive)
+
+    private fun drive(t: Uri): Drive? {
         val volumeId = runCatching { Docs.getTreeDocumentId(t).substringBefore(':') }.getOrNull() ?: return null
         val volume = mountedVolume(t) ?: return null
         val permissions = cr.persistedUriPermissions.firstOrNull { it.uri == t && it.isReadPermission } ?: return null
@@ -66,12 +67,12 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
     }
     fun selectConnected(): Drive? {
         drive()?.let { return it }
-        val previous = tree
-        for (s in prefs.getStringSet("drives", emptySet()).orEmpty()) {
-            tree = Uri.parse(s)
-            drive()?.let { return it }
+        for (saved in prefs.getStringSet("drives", emptySet()).orEmpty()) {
+            val candidate = Uri.parse(saved)
+            val drive = drive(candidate) ?: continue
+            tree = candidate
+            return drive
         }
-        tree = previous
         return null
     }
     fun phone(
@@ -286,7 +287,7 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
             val known = BackupCandidates(usb(includeManual = true, checkpoint = checkpoint), Media::size)
             val existingRecords by lazy {
                 manifest(checkpoint).distinctBy { it.optString("relativePath") }
-                    .associateByTo(mutableMapOf()) { it.optString("relativePath") }
+                    .associateBy { it.optString("relativePath") }
             }
             val writtenRecords = mutableMapOf<String, String>()
             val all = selected?.mapNotNull { uri ->
@@ -305,7 +306,6 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
                 checkpoint()
                 p = p.copy(current = m.name)
                 report(p)
-                var pending: Uri? = null
                 try {
                     val sourceHash = if (known.hasCandidates(m.size)) hash(m, checkpoint, buffer) else null
                     val match = sourceHash?.let { h -> known.find(m.size, h) { hash(it, checkpoint, buffer) } }
@@ -326,40 +326,41 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
                         val (dir, path, name) = destination.file(m)
                         val tmp = Docs.createDocument(cr, dir, "application/octet-stream", ".cb-${UUID.randomUUID()}.cbpartial")
                             ?: error("Cannot create temporary file")
-                        pending = tmp
-                        var written = 0L
-                        var updateAt = 0L
-                        val previousBytes = p.bytes
-                        val plannedBytes = p.totalBytes
-                        fun updateBytes() {
-                            val copiedBytes = previousBytes + written
-                            p = p.copy(bytes = copiedBytes, totalBytes = maxOf(plannedBytes + if (m.size < 0) written else 0L, copiedBytes))
-                            report(p)
-                        }
-                        val digest = try {
-                            copy(m, tmp, buffer, checkpoint) { n ->
-                                written += n
-                                check(written <= limit) { "File exceeds FAT32 maximum size" }
-                                val now = android.os.SystemClock.elapsedRealtime()
-                                if (now >= updateAt) {
-                                    updateAt = now + 200
-                                    updateBytes()
-                                }
+                        val (dest, digest) = backupTransaction(tmp, { Docs.deleteDocument(cr, it) }) { trackFinal ->
+                            var written = 0L
+                            var updateAt = 0L
+                            val previousBytes = p.bytes
+                            val plannedBytes = p.totalBytes
+                            fun updateBytes() {
+                                val copiedBytes = previousBytes + written
+                                p = p.copy(bytes = copiedBytes, totalBytes = maxOf(plannedBytes + if (m.size < 0) written else 0L, copiedBytes))
+                                report(p)
                             }
-                        } finally {
-                            updateBytes()
+                            val digest = try {
+                                copy(m, tmp, buffer, checkpoint) { n ->
+                                    written += n
+                                    check(written <= limit) { "File exceeds FAT32 maximum size" }
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (now >= updateAt) {
+                                        updateAt = now + 200
+                                        updateBytes()
+                                    }
+                                }
+                            } finally {
+                                updateBytes()
+                            }
+                            check((m.size < 0 || written == m.size) && digest == (sourceHash ?: hash(m, checkpoint, buffer))) {
+                                "Original changed during backup"
+                            }
+                            val final = Docs.renameDocument(cr, tmp, name) ?: error("Unable to finalize file")
+                            trackFinal(final)
+                            val dest = finalized(final, m, path)
+                            check(dest.size == written && (!m.manual || dest.name == m.name) && hash(dest, checkpoint, buffer) == digest) {
+                                "Final verification failed"
+                            }
+                            journal(destination.journal, dest, digest, dest.path, m.date)
+                            dest to digest
                         }
-                        check((m.size < 0 || written == m.size) && digest == (sourceHash ?: hash(m, checkpoint, buffer))) {
-                            "Original changed during backup"
-                        }
-                        val final = Docs.renameDocument(cr, tmp, name) ?: error("Unable to finalize file")
-                        pending = final
-                        val dest = finalized(final, m, path)
-                        check(dest.size == written && (!m.manual || dest.name == m.name) && hash(dest, checkpoint, buffer) == digest) {
-                            "Final verification failed"
-                        }
-                        journal(destination.journal, dest, digest, dest.path, m.date)
-                        pending = null
                         destination.names[dir]?.add(dest.name.lowercase(Locale.ROOT))
                         known.add(dest, digest)
                         writtenRecords[dest.path] = digest
@@ -376,8 +377,6 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
                     errors.add("${m.name}: ${e.message}")
                     p = p.copy(failed = p.failed + 1)
                     if (!connected()) throw e
-                } finally {
-                    pending?.let { runCatching { Docs.deleteDocument(cr, it) } }
                 }
                 p = p.copy(done = p.done + 1)
                 report(p)
@@ -446,10 +445,13 @@ class BackupEngine(val context: Context, private val pinnedTree: Uri? = null) {
             var pending: Uri? = null
             try {
                 val h = hash(m, checkpoint, buffer)
-                check(records[m.path]?.optString("sha256") == h) { "USB file has no valid verification record" }
+                val record = records[m.path]
+                check(record?.optBoolean("verified") == true && record.optString("sha256") == h && record.optLong("size", -1) == m.size) {
+                    "USB file has no valid verification record"
+                }
                 if (originals.find(m.size, h) { hash(it, checkpoint, buffer) } == null) {
                     val name = availableName(m.name, names)
-                    val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, m.mime); put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera/"); put(MediaStore.MediaColumns.IS_PENDING, 1); put("datetaken", records[m.path]?.optLong("captureDate") ?: m.date) }
+                    val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, m.mime); put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera/"); put(MediaStore.MediaColumns.IS_PENDING, 1); put("datetaken", record.optLong("captureDate", m.date)) }
                     val collection = if (m.video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                     val target = cr.insert(collection, values) ?: error("Cannot create phone file"); pending = target
                     check(copy(m, target, buffer, checkpoint) { n -> p = p.copy(bytes = p.bytes + n); report(p) } == h && hash(m.copy(uri = target), checkpoint, buffer) == h) { "Restore validation failed" }
@@ -481,6 +483,24 @@ private fun availableName(name: String, names: Set<String>): String {
     while (n.lowercase(Locale.ROOT) in names) n = "$base (${i++})$ext"
     return n
 }
+// Until the verification record is written, the transfer owns either its
+// temporary document or its renamed destination and must roll it back on error.
+internal fun <T, R> backupTransaction(
+    temporary: T,
+    discard: (T) -> Unit,
+    transfer: ((T) -> Unit) -> R,
+): R {
+    var pending = temporary
+    var complete = false
+    try {
+        val result = transfer { pending = it }
+        complete = true
+        return result
+    } finally {
+        if (!complete) runCatching { discard(pending) }
+    }
+}
+
 private const val COPY_BUFFER_SIZE = 256 * 1024
 
 fun sha256(input: InputStream, checkpoint: () -> Unit = {}): String =

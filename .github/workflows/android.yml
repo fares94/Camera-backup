@@ -92,7 +92,7 @@ jobs:
           suites = [ElementTree.parse(path).getroot()
                     for path in Path("app/build/test-results").rglob("TEST-*.xml")]
           names = {suite.get("name", "").rsplit(".", 1)[-1] for suite in suites}
-          assert {"HashTest", "BackupCandidatesTest"} <= names
+          assert {"HashTest", "BackupCandidatesTest", "BackupTransactionTest"} <= names
           for key in ("tests", "failures", "errors", "skipped"):
               print(f"{key}: {sum(int(suite.get(key, 0)) for suite in suites)}")
           PYTEST

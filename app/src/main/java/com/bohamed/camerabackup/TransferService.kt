@@ -125,6 +125,8 @@ class DriveReceiver : BroadcastReceiver() {
                     if (started) return@launch
                 }
                 notifyAction(context, if (low) "Low battery" else "USB drive connected", "Open Camera Backup to sync new camera media.")
+            } catch (e: SecurityException) {
+                android.util.Log.w("CameraBackup", "USB access was denied", e)
             } finally {
                 pending.finish()
             }

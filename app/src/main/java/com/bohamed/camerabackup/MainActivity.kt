@@ -113,13 +113,13 @@ private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
     var driveRefresh by remember { mutableIntStateOf(-1) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var pendingBackup by remember { mutableStateOf<List<Uri>?>(null) }
+    var pendingBackup by rememberSaveable { mutableStateOf<ArrayList<Uri>?>(null) }
     var files by remember { mutableStateOf(emptyList<Media>()) }
     var verified by remember { mutableStateOf(emptyList<Verified>()) }
     var selected by remember { mutableStateOf(emptySet<Uri>()) }
     var deletionRequested by rememberSaveable { mutableStateOf(arrayListOf<Uri>()) }
     val busy by Transfer.busy.collectAsState()
-    var autoSeen by remember { mutableStateOf<String?>(null) }
+    var autoSeen by rememberSaveable { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh++ }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) scope.launch {
@@ -150,7 +150,7 @@ private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
         val backup = mode == "sync" || mode == "manual"
         if (backup && drive?.writable != true) { error = "The selected USB drive is read-only."; return }
         if (mode != "manual" && !mediaGranted(ctx, videos || mode != "sync")) { permission.launch(permissions(videos || mode != "sync")); return }
-        if (backup && battery(ctx) in 0..29 && !approved) { pendingBackup = documents; return }
+        if (backup && battery(ctx) in 0..29 && !approved) { pendingBackup = ArrayList(documents); return }
         val request = Intent(ctx, TransferService::class.java).putExtra("mode", mode).putExtra("approved", approved)
         if (documents.isNotEmpty()) {
             request.clipData = ClipData.newRawUri("Selected files", documents.first()).apply {
@@ -235,7 +235,7 @@ private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
         if (auto && target.writable && autoSeen != e.tree.toString()) {
             autoSeen = e.tree.toString()
             if (battery(ctx) !in 0..29) { start("sync"); return@LaunchedEffect }
-            pendingBackup = emptyList()
+            pendingBackup = arrayListOf()
         }
         stats = null
         stats = withContext(Dispatchers.IO) {
@@ -332,10 +332,15 @@ private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
                     item { Text("Camera Backup · 1.1.2", style = MaterialTheme.typography.bodySmall) }
                 }
                 "history" -> {
-                    val a = remember(screen, busy) { JSONArray(prefs.getString("history", "[]")) }
+                    val history by produceState<JSONArray?>(null, busy) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching { JSONArray(prefs.getString("history", "[]")) }.getOrElse { JSONArray() }
+                        }
+                    }
+                    val a = history
                     LazyColumn(mod, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (a.length() == 0) item { Text("No backup sessions yet.") }
-                        items(a.length()) { i ->
+                        if (a?.length() == 0) item { Text("No backup sessions yet.") }
+                        if (a != null) items(a.length()) { i ->
                             val r = a.getJSONObject(a.length() - i - 1)
                             Panel {
                                 Text(r.optString("status"), fontWeight = FontWeight.SemiBold, color = if (r.optString("status") == "Completed") Green else MaterialTheme.colorScheme.error)
@@ -353,24 +358,24 @@ private fun CameraApp(activity: MainActivity, thumbnails: ThumbnailCache) {
                     val progress by Transfer.progress.collectAsState()
                     val paused by Transfer.paused.collectAsState()
                     LazyColumn(mod, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    val p = progress ?: Progress("Preparing")
-                    val fraction = if (p.total > 0) p.done.toFloat()/p.total else 0f
-                    val seconds = ((System.currentTimeMillis() - p.started) / 1000.0).coerceAtLeast(1.0)
-                    val speed = p.bytes / seconds
-                    item { Panel {
-                        Text(p.title, style = MaterialTheme.typography.titleLarge)
-                        Text(if (busy && paused) "Paused" else p.status)
-                        Text("${(fraction * 100).toInt()}%", style = MaterialTheme.typography.displaySmall)
-                        LinearProgressIndicator(progress = { fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth(), color = Green)
-                        Text("${p.done} / ${p.total} files · ${p.verified} verified · ${p.failed} failed")
-                        if (p.title != "Verifying backup") Text("${p.copied} files copied")
-                        Text(p.current, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("${sizeStr(p.bytes)} / ${sizeStr(p.totalBytes)}")
-                        Text(String.format(Locale.US, "%.2f MB/s", speed / 1e6))
-                        if (speed > 0 && busy) Text("Estimated time: ${((p.totalBytes - p.bytes).coerceAtLeast(0) / speed).toLong()} s")
-                    } }
-                    item { if (busy) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = { Transfer.paused.value = !paused }, modifier = Modifier.weight(1f)) { Text(if (paused) "Resume" else "Pause") }; OutlinedButton(onClick = { Transfer.cancelled.value = true }, modifier = Modifier.weight(1f)) { Text("Cancel") } } else Button(onClick = { screen = "home"; refresh++ }, modifier = Modifier.fillMaxWidth()) { Text("Done") } }
-                    items(p.errors) { Text(it, color = MaterialTheme.colorScheme.error) }
+                        val p = progress ?: if (busy) Progress("Preparing") else Progress("Transfer", status = "Interrupted")
+                        val fraction = if (p.total > 0) p.done.toFloat()/p.total else 0f
+                        val seconds = ((System.currentTimeMillis() - p.started) / 1000.0).coerceAtLeast(1.0)
+                        val speed = p.bytes / seconds
+                        item { Panel {
+                            Text(p.title, style = MaterialTheme.typography.titleLarge)
+                            Text(if (busy && paused) "Paused" else p.status)
+                            Text("${(fraction * 100).toInt()}%", style = MaterialTheme.typography.displaySmall)
+                            LinearProgressIndicator(progress = { fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth(), color = Green)
+                            Text("${p.done} / ${p.total} files · ${p.verified} verified · ${p.failed} failed")
+                            if (p.title != "Verifying backup") Text("${p.copied} files copied")
+                            Text(p.current, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("${sizeStr(p.bytes)} / ${sizeStr(p.totalBytes)}")
+                            Text(String.format(Locale.US, "%.2f MB/s", speed / 1e6))
+                            if (speed > 0 && busy) Text("Estimated time: ${((p.totalBytes - p.bytes).coerceAtLeast(0) / speed).toLong()} s")
+                        } }
+                        item { if (busy) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { OutlinedButton(onClick = { Transfer.paused.value = !paused }, modifier = Modifier.weight(1f)) { Text(if (paused) "Resume" else "Pause") }; OutlinedButton(onClick = { Transfer.cancelled.value = true }, modifier = Modifier.weight(1f)) { Text("Cancel") } } else Button(onClick = { screen = "home"; refresh++ }, modifier = Modifier.fillMaxWidth()) { Text("Done") } }
+                        items(p.errors) { Text(it, color = MaterialTheme.colorScheme.error) }
                     }
                 }
                 "delete", "restore" -> Column(mod) {
@@ -463,6 +468,7 @@ private class ThumbnailCache : LruCache<ThumbnailKey, Bitmap>(
     override fun sizeOf(key: ThumbnailKey, value: Bitmap): Int = value.allocationByteCount
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
 
 @Composable private fun Thumb(media: Media, cache: ThumbnailCache) {
